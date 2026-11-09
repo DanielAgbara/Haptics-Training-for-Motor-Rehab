@@ -1,0 +1,29 @@
+
+# Visual Studio generated files
+.vs/
+**/Debug/
+**/Release/
+**/x64/
+**/x86/
+**/obj/
+**/bin/
+**/out/
+
+# Compiled files
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.ipch
+*.pch
+
+# User-specific IDE settings
+*.suo
+*.VC.db
+*.VC.opendb
+*.vcxproj.user
+
+# Temporary files
+*.log
+*.tmp
