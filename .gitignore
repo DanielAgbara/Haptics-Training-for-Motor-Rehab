@@ -27,3 +27,7 @@
 # Temporary files
 *.log
 *.tmp
+
+# Local experiment session data
+/Test-data/
+/data/

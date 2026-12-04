@@ -10,12 +10,15 @@
 #include <algorithm>
 #include <stdexcept>
 #include <limits>
+#include <string>
+#include <utility>
+#include <cstddef>
 
 namespace rehabpath {
 using chai3d::cVector3d;
 using Path = std::vector<cVector3d>;
 static const double PI = 3.14159265358979323846;
-inline double clamp(double v, double lo, double hi) { return std::max(lo, std::min(hi,v)); }
+inline double clamp(double v, double lo, double hi) { return (std::max)(lo, (std::min)(hi,v)); }
 inline double norm(const cVector3d& v) { return v.length(); }
 inline double length(const cVector3d& a,const cVector3d& b) { return norm(b-a); }
 inline cVector3d lerp(const cVector3d& a, const cVector3d& b,double t){return a+(b-a)*t;}
@@ -243,4 +246,250 @@ inline TimedPath minimumJerk(const Path& w,double totalTime=4.0,int count=200){
     }
     result.points.front()=w.front();result.points.back()=w.back();return result;
 }
+
+// ============================================================================
+// EXPERIMENTAL TRAJECTORY LIBRARY
+// ============================================================================
+// Geometry only: all new shapes lie in the YZ task plane (X = 0).
+// Coordinates and region radii are in meters. Traversal is self-paced.
+// Generate once before a trial; do not construct paths in the servo loop.
+
+struct Region {
+    cVector3d center;
+    double radius;
+
+    bool contains(const cVector3d& position) const {
+        return (position - center).length() <= radius;
+    }
+};
+
+struct Checkpoint {
+    std::size_t pointIndex; // Index in the ordered polyline, not a spatial ID.
+    double arcLength;      // Distance from start along the polyline (m).
+    Region region;
+};
+
+struct Trajectory {
+    std::string id;
+    std::string name;
+    Path points;
+    bool closed = false;
+    double totalLength = 0.0;
+    Region start;
+    Region finish;
+    std::vector<Checkpoint> checkpoints;
+};
+
+struct LibraryConfig {
+    int samples = 401;
+    double startRadius = 0.004;
+    double finishRadius = 0.004;
+    double checkpointRadius = 0.004;
+    // These are development defaults, not finalized experimental parameters.
+    double lineLength = 0.10;
+    double circleRadius = 0.04;
+    double halfWidth = 0.06;
+    double halfHeight = 0.035;
+    double superellipseExponent = 4.0;
+    double verticalOffset = 0.0;
+};
+
+inline void requirePositive(double value, const char* message) {
+    if (!std::isfinite(value) || value <= 0.0)
+        throw std::invalid_argument(message);
+}
+
+// Sample a parametric planar curve, then distribute points by arc length.
+// A closed curve includes a duplicate endpoint to represent one full lap.
+template<class Function>
+inline Path planarCurve(Function f, bool closed, int count = 401) {
+    if (count < 3) throw std::invalid_argument("Curve needs at least 3 samples");
+    const int denseCount = (std::max)(2001, count);
+    Path raw;
+    raw.reserve(denseCount);
+    for (int i = 0; i < denseCount; ++i)
+        raw.push_back(f(2.0 * PI * i / (denseCount - 1)));
+    if (closed) raw.back() = raw.front();
+    return resample(raw, count);
+}
+
+inline Path ellipse(double a, double b, int count = 401) {
+    requirePositive(a, "Invalid ellipse half-width");
+    requirePositive(b, "Invalid ellipse half-height");
+    return planarCurve([=](double t) {
+        return cVector3d(0, a * std::cos(t), b * std::sin(t));
+    }, true, count);
+}
+
+inline Path circle(double radius, int count = 401) {
+    return ellipse(radius, radius, count);
+}
+
+inline Path figureEight(double a, double b, int count = 401) {
+    requirePositive(a, "Invalid figure-eight half-width");
+    requirePositive(b, "Invalid figure-eight half-height");
+    return planarCurve([=](double t) {
+        return cVector3d(0, a * std::sin(t), b * std::sin(2.0 * t));
+    }, true, count);
+}
+
+// Superellipse (hyperellipse in 2D): |y/a|^n + |z/b|^n = 1.
+// n=2 yields an ellipse; n>2 produces a rounded rectangular shape.
+inline Path superellipse(double a, double b, double n = 4.0, int count = 401) {
+    requirePositive(a, "Invalid superellipse half-width");
+    requirePositive(b, "Invalid superellipse half-height");
+    requirePositive(n, "Invalid superellipse exponent");
+    return planarCurve([=](double t) {
+        const double c = std::cos(t), s = std::sin(t);
+        return cVector3d(0, a * std::copysign(std::pow(std::abs(c), 2.0/n), c),
+                           b * std::copysign(std::pow(std::abs(s), 2.0/n), s));
+    }, true, count);
+}
+
+inline Path sineWave(double span, double amplitude, int count = 401) {
+    requirePositive(span, "Invalid sine-wave span");
+    requirePositive(amplitude, "Invalid sine-wave amplitude");
+    return planarCurve([=](double t) {
+        return cVector3d(0, span * (t/(2.0*PI)-0.5), amplitude * std::sin(t));
+    }, false, count);
+}
+
+inline Path spiral(double radius, int count = 401) {
+    requirePositive(radius, "Invalid spiral radius");
+    return planarCurve([=](double t) {
+        const double r = radius * (0.25 + 0.75*t/(2.0*PI));
+        return cVector3d(0, r*std::cos(t), r*std::sin(t));
+    }, false, count);
+}
+
+// Wrap any existing geometric generator in the same experimental metadata.
+// Fractions are strictly ordered arc-length fractions in (0,1).
+// For self-intersections, choose fractions on both sides of each crossing.
+inline Trajectory makeTrajectory(const std::string& id, const std::string& name,
+                                 const Path& points, bool closed,
+                                 const std::vector<double>& fractions,
+                                 const LibraryConfig& config = LibraryConfig()) {
+    validate(points);
+    requirePositive(config.startRadius, "Invalid start radius");
+    requirePositive(config.finishRadius, "Invalid finish radius");
+    requirePositive(config.checkpointRadius, "Invalid checkpoint radius");
+    if (closed && length(points.front(), points.back()) > 1e-8)
+        throw std::invalid_argument("Closed path must return to start");
+    if (fractions.empty()) throw std::invalid_argument("At least one checkpoint required");
+    Trajectory result;
+    result.id = id;
+    result.name = name;
+    result.points = points;
+    result.closed = closed;
+    result.start = Region{points.front(), config.startRadius};
+    result.finish = Region{points.back(), config.finishRadius};
+    std::vector<double> cumulative(points.size(), 0.0);
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        if (!std::isfinite(points[i].length()) || std::abs(points[i].x()) > 1e-8)
+            throw std::invalid_argument("Experimental path must be finite and planar (X=0)");
+        if (i) cumulative[i] = cumulative[i-1] + length(points[i-1], points[i]);
+    }
+    result.totalLength = cumulative.back();
+    requirePositive(result.totalLength, "Invalid path length");
+    double lastFraction = 0.0;
+    std::size_t lastIndex = 0;
+    for (double f : fractions) {
+        if (!std::isfinite(f) || f <= lastFraction || f >= 1.0)
+            throw std::invalid_argument("Checkpoint fractions must increase within (0,1)");
+        const double target = f * result.totalLength;
+        auto it = std::lower_bound(cumulative.begin(), cumulative.end(), target);
+        std::size_t index = static_cast<std::size_t>(it - cumulative.begin());
+        if (index > 0 && target-cumulative[index-1] < cumulative[index]-target) --index;
+        if (index <= lastIndex || index >= points.size()-1)
+            throw std::invalid_argument("Insufficient samples for distinct checkpoints");
+        result.checkpoints.push_back(Checkpoint{index, cumulative[index],
+            Region{points[index], config.checkpointRadius}});
+        lastIndex = index;
+        lastFraction = f;
+    }
+    // Reject overlapping successive gates, including the start and finish.
+    Region previous = result.start;
+    for (const auto& cp : result.checkpoints) {
+        if (length(previous.center, cp.region.center) <= previous.radius + cp.region.radius)
+            throw std::invalid_argument("Adjacent checkpoint regions overlap");
+        previous = cp.region;
+    }
+    if (length(previous.center, result.finish.center) <= previous.radius + result.finish.radius)
+        throw std::invalid_argument("Last checkpoint overlaps finish region");
+    return result;
+}
+
+// Candidate library, not a finalized experimental schedule.
+inline std::vector<Trajectory> buildLibrary(const LibraryConfig& c = LibraryConfig()) {
+    requirePositive(c.lineLength, "Invalid line length");
+    const std::vector<double> openGates = {0.2, 0.4, 0.6, 0.8};
+    const std::vector<double> loopGates = {0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875};
+    // Crossing at half a lap: do not use the crossing itself as a gate.
+    const std::vector<double> eightGates = {0.08, 0.20, 0.32, 0.43, 0.57, 0.68, 0.80, 0.92};
+    const Path waypoints = {cVector3d(0,-0.05,0), cVector3d(0,-0.02,0.025),
+                            cVector3d(0,0.02,-0.025), cVector3d(0,0.05,0)};
+    std::vector<Trajectory> library;
+    library.push_back(makeTrajectory("line", "Straight line", line(cVector3d(0,-c.lineLength/2,0), cVector3d(0,c.lineLength/2,0),c.samples),false,openGates,c));
+    library.push_back(makeTrajectory("circle", "Circle", circle(c.circleRadius,c.samples),true,loopGates,c));
+    library.push_back(makeTrajectory("ellipse", "Ellipse", ellipse(c.halfWidth,c.halfHeight,c.samples),true,loopGates,c));
+    library.push_back(makeTrajectory("figure8", "Figure eight", figureEight(c.halfWidth,c.halfHeight,c.samples),true,eightGates,c));
+    library.push_back(makeTrajectory("superellipse", "Hyperellipse / superellipse", superellipse(c.halfWidth,c.halfHeight,c.superellipseExponent,c.samples),true,loopGates,c));
+    library.push_back(makeTrajectory("sine", "Sinusoidal wave", sineWave(c.lineLength,c.halfHeight,c.samples),false,openGates,c));
+    library.push_back(makeTrajectory("spiral", "Spiral", spiral(c.halfWidth,c.samples),false,openGates,c));
+    library.push_back(makeTrajectory("bezier", "Piecewise Bezier", bezier(waypoints,c.samples),false,openGates,c));
+    library.push_back(makeTrajectory("spline", "Natural cubic spline", spline(waypoints,c.samples),false,openGates,c));
+    library.push_back(makeTrajectory("clothoid", "Clothoid-like curve", clothoid(waypoints,c.samples),false,openGates,c));
+    // The original screw() and minimumJerk() remain available separately.
+    return library;
+}
+
+// Independent per-hand tracking state. Reset before every trial. Call update
+// only after the experiment manager issues GO with both hands at the start.
+// This helper does not command forces or control the overall trial clock.
+struct HandProgress {
+    bool started = false;
+    bool finished = false;
+    std::size_t nextCheckpoint = 0;
+    double startTime = 0.0;
+    double finishTime = 0.0;
+    std::vector<double> checkpointTimes;
+
+    void reset(const Trajectory& trajectory) {
+        started = finished = false;
+        nextCheckpoint = 0;
+        startTime = finishTime = 0.0;
+        checkpointTimes.clear();
+        checkpointTimes.reserve(trajectory.checkpoints.size());
+    }
+
+    void update(const Trajectory& trajectory, const cVector3d& position, double time) {
+        if (finished || !std::isfinite(position.length()) || !std::isfinite(time)) return;
+        if (!started) {
+            if (trajectory.start.contains(position)) return;
+            started = true;
+            startTime = time;
+        }
+        if (nextCheckpoint < trajectory.checkpoints.size()) {
+            if (trajectory.checkpoints[nextCheckpoint].region.contains(position)) {
+                checkpointTimes.push_back(time);
+                ++nextCheckpoint;
+            }
+            return;
+        }
+        if (trajectory.finish.contains(position)) {
+            finished = true;
+            finishTime = time;
+        }
+    }
+};
+
+// Arc bounds for branch-aware closest-point error. Capture these indices with
+// each sample (before advancing the checkpoint for that sample, consistently).
+inline std::pair<std::size_t,std::size_t> activeArc(const Trajectory& t, std::size_t nextCheckpoint) {
+    if (nextCheckpoint > t.checkpoints.size())
+        throw std::out_of_range("Checkpoint index out of range");
+    return {nextCheckpoint == 0 ? 0 : t.checkpoints[nextCheckpoint-1].pointIndex,
+            nextCheckpoint == t.checkpoints.size() ? t.points.size()-1 : t.checkpoints[nextCheckpoint].pointIndex};
+}
+
 } // namespace rehabpath
