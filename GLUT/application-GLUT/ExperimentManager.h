@@ -28,7 +28,7 @@ class ExperimentManager {
     std::vector<Trial> plan;
     std::size_t cursor = 0;
     const rehabpath::Trajectory* path = nullptr; // Owner must keep geometry alive.
-    State status = State::WaitingForStart;
+    State status = State::Rest; // Show the first stage before preparing a trial.
     Events events_;
     const char* reason_ = "";
     double lastTime = -std::numeric_limits<double>::infinity();
@@ -85,9 +85,9 @@ public:
         path = nullptr;
         if (++cursor == plan.size()) { status = State::SessionComplete; return; }
         const Trial& next = current();
-        // Familiarization and scored trials belong to the same training block.
+        // Pause at every stage or block boundary, including familiarization.
         const bool breakRequired = (previous.block != next.block) ||
-            (next.block == 0 && previous.phase != next.phase);
+            (previous.phase != next.phase);
         status = breakRequired ? State::Rest : State::WaitingForStart;
     }
     void endRest() { if (status == State::Rest) status = State::WaitingForStart; }

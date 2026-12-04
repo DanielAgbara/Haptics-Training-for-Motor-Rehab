@@ -82,6 +82,9 @@ std::atomic<const rehabpath::Trajectory*> previewStart(nullptr);
 rehabtrajectory::TrajectoryManager trajectoryManager;
 cLabel* labelPath = nullptr;
 cLabel* labelTrial = nullptr;
+cLabel* transitionTitle = nullptr;
+cLabel* transitionStage = nullptr;
+cLabel* transitionPrompt = nullptr;
 
 // Protocol mode is separate from the graphics-rate manual preview.
 namespace ex = rehabexperiment;
@@ -182,6 +185,18 @@ void selectStudyPath(const std::string& id)
         if (trajectoryManager.current().id == id) return;
     }
     throw std::runtime_error("Unknown trajectory ID: " + id);
+}
+
+// Human-readable stage names for both experiment modes.
+const char* stageName(ex::Phase phase)
+{
+    switch (phase) {
+        case ex::Phase::Practice: return "Practice";
+        case ex::Phase::PreTest: return "Pre-test";
+        case ex::Phase::Familiarization: return "Familiarization";
+        case ex::Phase::ConditionTrial: return "Scored trials";
+        default: return "Post-test";
+    }
 }
 
 void prepareStudyTrial()
@@ -446,7 +461,8 @@ int main(int argc, char* argv[])
                   << ',' << maxForce[i] << '\n';
             }
             f.close();
-            prepareStudyTrial();
+            // Start on the practice transition, not on a live trajectory.
+            protocolState.store(experiment->state());
         }
     }
     catch (const std::exception& e)
@@ -468,6 +484,15 @@ int main(int argc, char* argv[])
         *label = new cLabel(font);
         (*label)->m_fontColor.setWhite();
         camera->m_frontLayer->addChild(*label);
+    }
+    // Dedicated centered transition labels (graphics thread only).
+    transitionTitle = new cLabel(NEW_CFONT_CALIBRI_20());
+    transitionStage = new cLabel(font);
+    transitionPrompt = new cLabel(font);
+    for (auto* label : {transitionTitle, transitionStage, transitionPrompt}) {
+        label->m_fontColor.setWhite();
+        camera->m_frontLayer->addChild(label);
+        label->setShowEnabled(false);
     }
     if (experiment) labelKeys->setText(std::string("Leader grey button: GO   Space: continue   X: Abort   Q: Quit") +
         (testing ? "   S: Skip trial" : ""));
@@ -524,7 +549,9 @@ void keySelect(unsigned char key, int x, int y)
             skipPending = true;
             skipRequested.store(true);
         }
-        if (key == 'x' || key == 'X') abortRequested.store(true);
+        if ((key == 'x' || key == 'X') &&
+            (state == ex::State::Running || state == ex::State::Ready || state == ex::State::WaitingForStart))
+            abortRequested.store(true);
         if (key == ' ') {
             if (state == ex::State::Aborted) {
                 saveAndAdvanceStudy();
@@ -604,11 +631,11 @@ void updateGraphics(void)
             state == ex::State::Running ? "GO - follow arrows" :
             state == ex::State::Completed ? "Complete - saving" :
             state == ex::State::Aborted ? "Aborted - SPACE to save and advance" :
-            state == ex::State::Rest ? "Practice the preview path - SPACE to continue" :
+            state == ex::State::Rest ? "SPACE to continue" :
             state == ex::State::SessionComplete ? "Session complete" : "Move both cursors to start";
         labelTrial->setText(loggingFailed.load() ? "LOGGING ERROR - session stopped" : trialTitle + " | " + message);
     }
-    labelMode->setText(experiment ? "PROTOCOL BENCH TEST" : std::string(workspace.assistanceEligible() ? "BENCH: " : "PREVIEW ONLY: ") + modeName(feedbackMode.load()));
+    labelMode->setText(experiment ? std::string(testing ? "TEST EXPERIMENT: " : "EXPERIMENT: ") + modeName(feedbackMode.load()) : std::string(workspace.assistanceEligible() ? "BENCH: " : "PREVIEW ONLY: ") + modeName(feedbackMode.load()));
     labelPath->setText(trajectoryManager.pathText());
     labelPath->setLocalPos(15, windowH - 150);
     labelTrial->setLocalPos(15, windowH - 180);
@@ -626,6 +653,31 @@ void updateGraphics(void)
 
     labelRates->setLocalPos(
         (int)(0.5 * (windowW - labelRates->getWidth())), 15);
+
+    // Rest is a real protocol state: no path, cursors, or trial overlays.
+    const bool transition = experiment && !loggingFailed.load() &&
+        protocolState.load() == ex::State::Rest;
+    trajectoryManager.setVisible(!transition);
+    for (unsigned i = 0; i < deviceCount; ++i) cursors[i]->setShowEnabled(!transition);
+    for (auto* label : {labelRates, labelMode, labelKeys, labelDevices,
+                        labelLimits, labelPath, labelTrial}) label->setShowEnabled(!transition);
+    for (auto* label : {transitionTitle, transitionStage, transitionPrompt})
+        label->setShowEnabled(transition);
+    if (transition) {
+        // The schedule cursor changes only on the graphics thread.
+        const auto& next = experiment->current();
+        transitionTitle->setText(next.block ? "BLOCK " + std::to_string(next.block) + " OF 3" :
+            std::string(stageName(next.phase)));
+        transitionStage->setText(next.block ? std::string(stageName(next.phase)) + " | " +
+            modeName(controllerMode(next.condition)) : (testing ? "TEST EXPERIMENT" : "EXPERIMENT"));
+        transitionPrompt->setText("Press SPACEBAR to continue");
+        auto center = [&](cLabel* label, int offset) {
+            label->setLocalPos((windowW - label->getWidth()) / 2.0, windowH / 2.0 + offset);
+        };
+        center(transitionTitle, 55);
+        center(transitionStage, 15);
+        center(transitionPrompt, -45);
+    }
 
     world->updateShadowMaps(false, false);
     camera->renderView(windowW, windowH);

@@ -105,6 +105,12 @@ public:
         trialState = TrialState::WAIT_FOR_START;
     }
 
+    // Hide all paths during a protocol transition; restore only the selected path.
+    void setVisible(bool visible) {
+        for (std::size_t i = 0; i < pathGroups.size(); ++i)
+            pathGroups[i]->setShowEnabled(visible && i == selectedPath, true);
+    }
+
     void next() { select((selectedPath + 1) % count()); }
     void previous() { select((selectedPath + count() - 1) % count()); }
     void reset() { select(selectedPath); }

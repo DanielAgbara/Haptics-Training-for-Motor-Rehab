@@ -39,13 +39,13 @@ namespace rehabcontrol {
     struct Gains {
 
         // Affected hand spring stiffness (N/m)
-        double affectedK = 20.0;
+        double affectedK = 30.0;
 
         // Affected hand relative damping (N*s/m)
-        double affectedB = 0.01;
+        double affectedB = 0.1;
 
         // Unaffected hand relative damping (N*s/m)
-        double unaffectedB = 0.01;
+        double unaffectedB = 0.1;
     };
 
     // =====================================================
