@@ -92,7 +92,9 @@ std::mutex experimentMutex; // Servo uses try_lock; never waits for disk I/O.
 std::vector<ex::Sample> trialSamples;
 constexpr std::size_t SAMPLE_CAPACITY = 300000;
 std::atomic<ex::State> protocolState(ex::State::WaitingForStart);
-std::atomic<bool> goRequested(false), abortRequested(false);
+std::atomic<bool> goRequested(false), abortRequested(false), skipRequested(false);
+bool testing = false;
+bool skipPending = false; // Graphics thread only.
 std::atomic<bool> loggingFailed(false);
 unsigned participantSlot = 0, leaderDevice = 0;
 std::string sessionFolder;
@@ -221,9 +223,19 @@ void saveAndAdvanceStudy()
             return;
         }
         experiment->advance();
+        skipPending = false;
+        skipRequested.store(false);
         protocolPath = nullptr;
         if (experiment->state() == ex::State::WaitingForStart) prepareStudyTrial();
-        else protocolState.store(experiment->state());
+        else {
+            if (experiment->state() == ex::State::Rest) {
+                const auto& next = experiment->current();
+                selectStudyPath(next.shape);
+                trialTitle = next.block ? "Next: training block " + std::to_string(next.block) :
+                    next.phase == ex::Phase::PreTest ? "Next: pre-test" : "Next: post-test";
+            }
+            protocolState.store(experiment->state());
+        }
     } catch (const std::exception& e) {
         loggingFailed.store(true);
         cerr << "Study stopped: " << e.what() << endl;
@@ -233,15 +245,16 @@ void saveAndAdvanceStudy()
 // ==============================================================================
 // 4. INITIALIZATION
 // ==============================================================================
-void createSessionDirectory(const std::string& path, bool allowExisting)
+bool createSessionDirectory(const std::string& path)
 {
 #ifdef _WIN32
     const int result = _mkdir(path.c_str());
 #else
     const int result = mkdir(path.c_str(), 0777);
 #endif
-    if (result != 0 && !(allowExisting && errno == EEXIST))
-        throw std::runtime_error("Cannot create a new session directory: " + path);
+    if (result == 0) return true;
+    if (errno == EEXIST) return false;
+    throw std::runtime_error("Cannot create session directory: " + path);
 }
 
 int main(int argc, char* argv[])
@@ -250,7 +263,7 @@ int main(int argc, char* argv[])
     // Both session modes take a recruitment slot and a physical leader index.
     if (argc > 1) {
         try {
-            const bool testing = std::string(argv[1]) == "--test-experiment";
+            testing = std::string(argv[1]) == "--test-experiment";
             if ((argc != 4 && argc != 5) || (!testing && std::string(argv[1]) != "--experiment"))
                 throw std::invalid_argument("Usage: app [--test-experiment|--experiment] SLOT LEADER [SESSION_FOLDER]");
             participantSlot = static_cast<unsigned>(std::stoul(argv[2]));
@@ -261,9 +274,12 @@ int main(int argc, char* argv[])
                 sessionFolder = argv[4];
             } else {
                 const std::string parent = testing ? "Test-data" : "data";
-                sessionFolder = parent + (testing ? "/test_1" : "/subject_01");
-                createSessionDirectory(parent, true);
-                createSessionDirectory(sessionFolder, false);
+                createSessionDirectory(parent);
+                for (unsigned index = 1; ; ++index) {
+                    const std::string number = std::to_string(index);
+                    sessionFolder = parent + (testing ? "/test_" : index < 10 ? "/subject_0" : "/subject_") + number;
+                    if (createSessionDirectory(sessionFolder)) break;
+                }
             }
             cout << "Session output: " << sessionFolder << endl;
             experiment.reset(new ex::ExperimentManager(studyConfig, participantSlot));
@@ -375,6 +391,7 @@ int main(int argc, char* argv[])
 
     glutDisplayFunc(updateGraphics);
     glutKeyboardFunc(keySelect);
+    glutIgnoreKeyRepeat(1);
     glutReshapeFunc(resizeWindow);
 
     // Create the world, camera and light.
@@ -452,7 +469,8 @@ int main(int argc, char* argv[])
         (*label)->m_fontColor.setWhite();
         camera->m_frontLayer->addChild(*label);
     }
-    if (experiment) labelKeys->setText("Leader grey button: GO   Space: resume / acknowledge abort   X: Abort   Q: Quit");
+    if (experiment) labelKeys->setText(std::string("Leader grey button: GO   Space: continue   X: Abort   Q: Quit") +
+        (testing ? "   S: Skip trial" : ""));
     else labelKeys->setText("0/N: None  1/U: Unilateral  2/B: Bilateral  P/O: Path  R: Repeat  Q: Quit");
     labelLimits->setText("Caps D0/D1: " + cStr(maxForce[0], 1) + "/" +
         cStr(maxForce[1], 1) + " N");
@@ -501,6 +519,11 @@ void keySelect(unsigned char key, int x, int y)
     if (experiment) {
         if (loggingFailed.load()) return;
         const auto state = protocolState.load();
+        if ((key == 's' || key == 'S') && testing && !skipPending &&
+            (state == ex::State::WaitingForStart || state == ex::State::Ready || state == ex::State::Running)) {
+            skipPending = true;
+            skipRequested.store(true);
+        }
         if (key == 'x' || key == 'X') abortRequested.store(true);
         if (key == ' ') {
             if (state == ex::State::Aborted) {
@@ -549,7 +572,7 @@ void updateGraphics(void)
 {
     if (experiment && !loggingFailed.load()) {
         const auto state = protocolState.load();
-        if (state == ex::State::Completed || (quitAfterSave && state == ex::State::Aborted)) {
+        if (state == ex::State::Completed || ((quitAfterSave || skipPending) && state == ex::State::Aborted)) {
             saveAndAdvanceStudy();
             if (savedForQuit) exit(0);
         }
@@ -581,7 +604,7 @@ void updateGraphics(void)
             state == ex::State::Running ? "GO - follow arrows" :
             state == ex::State::Completed ? "Complete - saving" :
             state == ex::State::Aborted ? "Aborted - SPACE to save and advance" :
-            state == ex::State::Rest ? "Rest - SPACE to continue" :
+            state == ex::State::Rest ? "Practice the preview path - SPACE to continue" :
             state == ex::State::SessionComplete ? "Session complete" : "Move both cursors to start";
         labelTrial->setText(loggingFailed.load() ? "LOGGING ERROR - session stopped" : trialTitle + " | " + message);
     }
@@ -726,6 +749,7 @@ void updateHaptics(void)
                 }
                 const auto before = experiment->state();
                 // While waiting, invalid startup/dock samples do not constitute a trial.
+                if (skipRequested.exchange(false)) experiment->abort("operator_skip");
                 if (abortRequested.exchange(false)) experiment->abort();
                 if (before == ex::State::Running || sample.valid) experiment->update(sample);
                 // A latched force fault must not leave the protocol waiting indefinitely.
@@ -795,7 +819,7 @@ void updateHaptics(void)
         {
             const bool phaseChanged = guiding ? (trialRunning.load() ||
                 (!experiment && previewStart.load() != start) ||
-                (experiment && abortRequested.load())) : !trialRunning.load();
+                (experiment && (abortRequested.load() || skipRequested.load()))) : !trialRunning.load();
             if (phaseChanged || feedbackMode.load() != mode || forceFault.load())
                 forces[i].zero();
             if (!commandForce(i, forces[i]))
