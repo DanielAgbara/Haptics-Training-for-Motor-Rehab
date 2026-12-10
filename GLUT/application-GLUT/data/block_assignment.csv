@@ -1,0 +1,13 @@
+participant_id,block_1,block_2,block_3
+1,B,N,U
+2,N,U,B
+3,U,B,N
+4,B,U,N
+5,N,B,U
+6,U,N,B
+7,N,B,U
+8,B,U,N
+9,U,N,B
+10,N,U,B
+11,B,N,U
+12,U,B,N

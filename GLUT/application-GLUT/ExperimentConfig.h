@@ -1,5 +1,6 @@
 #pragma once
-// Study settings and reproducible, counterbalanced session plans (C++14).
+// Study protocol (C++14). No data logging.
+#include "Participant.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -9,7 +10,6 @@
 #include <vector>
 
 namespace rehabexperiment {
-enum class Condition { N, U, B };
 enum class Phase { Practice, PreTest, Familiarization, ConditionTrial, PostTest };
 inline const char* name(Condition c) { return c == Condition::N ? "N" : c == Condition::U ? "U" : "B"; }
 inline const char* name(Phase p) {
@@ -23,19 +23,17 @@ inline const char* name(Phase p) {
 }
 struct ExperimentConfig {
     // Candidate shapes may be changed BEFORE freezing the study configuration.
-    std::array<std::string, 2> shapes{{"circle", "figure8"}};
-    std::uint32_t seed = 384;          // Save seed and generated assignment table.
-    unsigned repetitionsPerShape = 3;
+    std::array<std::string, 8> shapes{{"circle", "superellipse", "sine", "ellipse", "bezier", "spiral", "clothoid", "figure8"}};
+    unsigned repetitionsPerShape = 2;
     double analysisHz = 200.0;        // Provisional uniform resampling rate.
     double maxSampleGapS = 0.05;      // Provisional data-quality threshold.
     double trialTimeoutS = 120.0;     // Provisional timeout, not specified in paper.
-    double maxForceN = 3.0;           // Requested ceiling, NOT validated operating force.
-    double stiffness = 25.0, followerDamping = 0.01, leaderDamping = 0.01;
+    // Controller gains are defined only in RehabilitationController.h.
+    // The application applies the shared device-specific force ceiling.
     void validate() const {
-        if (shapes[0].empty() || shapes[1].empty() || shapes[0] == shapes[1] ||
-            repetitionsPerShape == 0 || repetitionsPerShape > 100 ||
+        if (repetitionsPerShape != 2 ||
             !(analysisHz > 0 && analysisHz <= 10000) || !(maxSampleGapS > 0 && maxSampleGapS <= 1) ||
-            !(trialTimeoutS > 0 && trialTimeoutS <= 600) || !(maxForceN > 0 && maxForceN <= 3))
+            !(trialTimeoutS > 0 && trialTimeoutS <= 600))
             throw std::invalid_argument("Invalid experiment configuration");
     }
 };
@@ -47,40 +45,25 @@ struct Trial {
     unsigned block;                  // 1-3 for condition blocks, 0 otherwise.
     bool scored() const { return phase == Phase::ConditionTrial || phase == Phase::PreTest || phase == Phase::PostTest; }
 };
-// participantSlot is the preassigned recruitment slot 0..11, NOT a name or ID.
-// Shuffling in sets of six balances position and first-order transitions.
-inline std::vector<Trial> makeSchedule(const ExperimentConfig& cfg, unsigned participantSlot) {
+// Both modes execute the full protocol; only block assignment differs.
+inline std::vector<Trial> makeSchedule(const ExperimentConfig& cfg, unsigned participantSlot, bool testing = false) {
     cfg.validate();
-    if (participantSlot >= 12) throw std::invalid_argument("Expected participant slot 0..11");
-    using C = Condition;
-    std::array<std::string, 6> orders{{"NUB","NBU","UNB","UBN","BNU","BUN"}};
-    std::mt19937 allocation(cfg.seed);
-    for (unsigned set = 0; set <= participantSlot / 6; ++set) {
-        orders = {{"NUB","NBU","UNB","UBN","BNU","BUN"}};
-        std::shuffle(orders.begin(), orders.end(), allocation);
-    }
-    std::mt19937 rng(cfg.seed ^ (0x9e3779b9u * (participantSlot + 1)));
-    auto shapes = cfg.shapes;
-    std::shuffle(shapes.begin(), shapes.end(), rng);
-    std::vector<Trial> result;
-    auto add = [&](Phase p, C c, const std::string& s, unsigned b) {
-        result.push_back(Trial{static_cast<unsigned>(result.size()+1), p, c, s, b});
+    const auto order = blockOrder(participantSlot, testing);
+    std::vector<Trial> plan = {
+        {1, Phase::Practice, Condition::N, "line", 0},
+        {2, Phase::PreTest, Condition::N, "triple_sine", 0},
+        {3, Phase::PreTest, Condition::N, "rose5", 0},
+        {4, Phase::PreTest, Condition::N, "lissajous34", 0}
     };
-    for (const auto& s : shapes) add(Phase::Practice, C::N, s, 0);
-    for (const auto& s : shapes) add(Phase::PreTest, C::N, s, 0);
-    unsigned block = 0;
-    for (char ch : orders[participantSlot % 6]) {
-        ++block;
-        C c = ch == 'N' ? C::N : ch == 'U' ? C::U : C::B;
-        // Familiarization shape is a provisional randomized choice.
-        add(Phase::Familiarization, c, shapes[rng() % 2], block);
-        std::vector<std::string> shuffled;
-        for (unsigned j=0; j<cfg.repetitionsPerShape; ++j)
-            for (const auto& s : shapes) shuffled.push_back(s);
-        std::shuffle(shuffled.begin(), shuffled.end(), rng);
-        for (const auto& s : shuffled) add(Phase::ConditionTrial, c, s, block);
-    }
-    for (const auto& s : shapes) add(Phase::PostTest, C::N, s, 0);
-    return result;
+    for (unsigned block = 0; block < order.size(); ++block)
+        for (unsigned pass = 0; pass < cfg.repetitionsPerShape; ++pass)
+            for (const auto& shape : cfg.shapes)
+                plan.push_back(Trial{static_cast<unsigned>(plan.size()+1), Phase::ConditionTrial,
+                                    order[block], shape, block+1});
+    // Post-test condition is chosen by the participant after training.
+    for (const auto& shape : {"triple_sine", "rose5", "lissajous34"})
+        plan.push_back(Trial{static_cast<unsigned>(plan.size()+1), Phase::PostTest,
+                             Condition::N, shape, 0});
+    return plan;
 }
 } // namespace rehabexperiment

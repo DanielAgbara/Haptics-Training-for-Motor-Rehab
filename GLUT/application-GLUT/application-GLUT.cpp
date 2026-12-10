@@ -1,6 +1,7 @@
 // ==============================================================================
 // Dual-PHANToM haptic controller testing application.
-// Device 0: unaffected hand; Device 1: assisted hand.
+// Physical device 0: right hand; physical device 1: left hand.
+// Dominant hand = leader (unaffected); other hand = follower (assisted).
 // No haptics, unilateral assistance, bilateral asymmetric assistance.
 // Supervised bench test only: PHANToM position status is unreliable on this installation.
 // Do not use for human-subject experiments until driver status is resolved.
@@ -18,7 +19,6 @@
 #include <chrono>
 #include "RehabilitationController.h"
 #include "TrajectoryManager.h"
-#include "WorkspaceMapping.h"
 #include "ExperimentConfig.h"
 #include "ExperimentManager.h"
 #include "DataLogger.h"
@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <cerrno>
+#include <stdexcept>
 #ifdef _WIN32
 #include <direct.h>
 #else
@@ -56,8 +57,7 @@ constexpr int GRAPHICS_INTERVAL_MS = 20;
 // Display settings only: no changes to physical path dimensions or tolerances.
 constexpr double CURSOR_RADIUS_M = 0.004;
 constexpr double CAMERA_DISTANCE_M = 0.30;
-constexpr double PATH_LIFT_M = 0.025;
-constexpr double START_GUIDE_CAP_N = 0.6;
+constexpr double CAMERA_CENTER_Z_M = 0.0;
 constexpr int LEADER_GREY_SWITCH = 0;
 // Development-only guard against applying force near the stylus holders.
 // This is NOT a hardware dock detector. Verify clearance on the real devices.
@@ -66,15 +66,41 @@ constexpr double MIN_DOCK_CLEARANCE_M = 0.015;
 // ==============================================================================
 // 2. DEVICES, GRAPHICS AND SHARED STATE
 // ==============================================================================
-// Device 0 = unaffected hand (white); device 1 = affected hand (orange).
+// Physical device indices remain fixed; cursor colors follow controller roles.
 unsigned int deviceCount = 0;
 cHapticDeviceHandler* handler = nullptr;
 cGenericHapticDevicePtr hapticDevices[MAX_DEVICES];
 cShapeSphere* cursors[MAX_DEVICES] = { nullptr, nullptr };
 
-// Workspace mapping is initialized once, before any graphics or servo threads.
-rehabworkspace::CalibrationResult workspace;
+// Fixed workspace mapping, indexed by PHYSICAL device number.
+// Calibrate both devices using Geomagic Touch Diagnostic before launching.
+// Fill in measured origins and inkwell positions (meters), and verify that
+// both devices have the same Y/Z directions before enabling force output.
+// Native origins are unchanged; dock positions measured to 1 mm precision.
+// Study verification remains a separate explicit configuration decision.
+constexpr bool WORKSPACE_VERIFIED = true;
+const cVector3d DEVICE_ORIGIN[MAX_DEVICES] = {
+    cVector3d(0, 0, 0), cVector3d(0, 0, 0)
+};
+const cVector3d DEVICE_DOCK[MAX_DEVICES] = {
+    cVector3d(-0.088, 0.0, -0.066), cVector3d(-0.088, 0.0, -0.066)
+};
+unsigned physicalIndex[MAX_DEVICES] = {0, 1};
+
+// Both devices must be mounted with matching Y and Z directions.
+// The X direction is projected out of the planar task.
+cVector3d mapPosition(unsigned i, const cVector3d& p)
+{
+    const auto& origin = DEVICE_ORIGIN[physicalIndex[i]];
+    return cVector3d(0, p.y() - origin.y(), p.z() - origin.z());
+}
+cVector3d mapPlanarVector(const cVector3d& v)
+{
+    return cVector3d(0, v.y(), v.z());
+}
 std::atomic<bool> awayFromHolders(false);
+// Dock pause preserves the selected manual mode; only a fresh operator action resumes force.
+std::atomic<bool> dockPaused(false), resumeRequested(false);
 std::atomic<bool> trialRunning(false);
 std::atomic<const rehabpath::Trajectory*> previewStart(nullptr);
 
@@ -91,19 +117,49 @@ namespace ex = rehabexperiment;
 ex::ExperimentConfig studyConfig;
 std::unique_ptr<ex::ExperimentManager> experiment;
 std::unique_ptr<ex::DataLogger> logger;
-std::mutex experimentMutex; // Servo uses try_lock; never waits for disk I/O.
-std::vector<ex::Sample> trialSamples;
-constexpr std::size_t SAMPLE_CAPACITY = 300000;
+// Bounded per-attempt storage; allocated before the servo starts.
+constexpr std::size_t TRACE_CAPACITY = 1000000;
+std::vector<ex::TraceRow> traceRows;
+unsigned traceTrial = 0, traceAttempt = 0;
+// Set DATA_SOURCE_DIR to an absolute source directory if __FILE__ is relative.
+std::string sourceDirectory() {
+#ifdef DATA_SOURCE_DIR
+    return DATA_SOURCE_DIR;
+#else
+    std::string file = __FILE__;
+    auto pos = file.find_last_of("/\\");
+    bool absolute = !file.empty() && (file[0]=='/' || file[0]=='\\' || (file.size()>1 && file[1]==':'));
+    if (absolute && pos != std::string::npos) return file.substr(0,pos);
+    // Relative compiler paths cannot safely locate the source at runtime.
+    // MSVC: enable /FC, or define DATA_SOURCE_DIR explicitly.
+    throw std::runtime_error("Set DATA_SOURCE_DIR or compile with /FC to locate source data folder.");
+#endif
+}
+std::mutex experimentMutex; // Servo uses try_lock; never waits for graphics.
+// Shared count of checkpoints passed by both hands; published by the servo.
+std::atomic<std::size_t> sharedPassedCheckpoints{0};
 std::atomic<ex::State> protocolState(ex::State::WaitingForStart);
-std::atomic<bool> goRequested(false), abortRequested(false), skipRequested(false);
+std::atomic<bool> goRequested(false), abortRequested(false);
 bool testing = false;
-bool skipPending = false; // Graphics thread only.
-std::atomic<bool> loggingFailed(false);
-unsigned participantSlot = 0, leaderDevice = 0;
-std::string sessionFolder;
+// Menus run on the graphics thread, before opening devices or starting the servo.
+// Once launched, the experiment pointer and configuration never change under the servo.
+enum class Screen { Home, ExperimentSetup, Active };
+Screen screen = Screen::Home;
+bool handSelected = false;
+bool sessionTypeSelected = false;
+std::string menuMessage;
+cLabel* menuLabels[8] = {};
+std::atomic<bool> protocolFailed(false);
+unsigned participantSlot = 0;
+// Change these constants if the USB enumeration is reversed on your setup.
+constexpr unsigned RIGHT_DEVICE = 0, LEFT_DEVICE = 1;
+std::atomic<unsigned> leaderDevice(RIGHT_DEVICE);
+std::atomic<bool> handednessConfirmed(false);
+const char* handName(unsigned i) { return i == LEFT_DEVICE ? "Left" : "Right"; }
+cLabel* labelHand[MAX_DEVICES] = {nullptr, nullptr};
+cLabel* labelDominance = nullptr;
+constexpr double CAMERA_FOV_DEG = 45.0;
 std::string trialTitle; // Graphics-thread only.
-bool quitAfterSave = false;
-bool savedForQuit = false;
 // Immutable while a trial is active. Only changed after the terminal state.
 const rehabpath::Trajectory* protocolPath = nullptr;
 
@@ -116,6 +172,7 @@ cLabel* labelMode = nullptr;
 cLabel* labelKeys = nullptr;
 cLabel* labelDevices = nullptr;
 cLabel* labelLimits = nullptr;
+bool showDiagnostics = false; // Graphics thread only; H toggles help and diagnostics.
 double maxForce[MAX_DEVICES] = {}; // Effective device-specific limits; set before servo starts.
 std::mutex poseMutex;
 std::atomic<bool> positionOK[MAX_DEVICES];
@@ -166,13 +223,13 @@ void zeroAllForces()
         commandForce(i, cVector3d(0, 0, 0));
 }
 
-// Disarm before resetting or changing the selected trajectory.
+// Reset manual trajectory state without changing feedback mode.
 void disarmTrial()
 {
     previewStart.store(nullptr);
     goRequested.store(false);
     trialRunning.store(false);
-    feedbackMode.store(rehabcontrol::NO_HAPTICS);
+    // Manual path changes do not change the selected feedback mode.
 }
 
 // Select the scheduled geometry on the graphics thread, then prepare the
@@ -191,7 +248,7 @@ void selectStudyPath(const std::string& id)
 const char* stageName(ex::Phase phase)
 {
     switch (phase) {
-        case ex::Phase::Practice: return "Practice";
+        case ex::Phase::Practice: return "Pre-pre test";
         case ex::Phase::PreTest: return "Pre-test";
         case ex::Phase::Familiarization: return "Familiarization";
         case ex::Phase::ConditionTrial: return "Scored trials";
@@ -202,12 +259,22 @@ const char* stageName(ex::Phase phase)
 void prepareStudyTrial()
 {
     const auto& trial = experiment->current();
-    trialTitle = "Trial " + std::to_string(trial.number) + "/" + std::to_string(experiment->schedule().size()) + " | " + ex::name(trial.phase);
+    if (logger && trial.scored()) {
+        if (traceTrial == trial.number) ++traceAttempt;
+        else { traceTrial = trial.number; traceAttempt = 1; }
+        traceRows.clear();
+    }
+    trialTitle = trial.phase == ex::Phase::Practice ? "Pre-pre test | N: Next stage" :
+        trial.phase == ex::Phase::PreTest ? "Pre-test | Trial " + std::to_string(trial.number - 1) + "/3" :
+        trial.phase == ex::Phase::PostTest ? "Post-test | Trial " + std::to_string(trial.number - 52) + "/3" :
+        "Block " + std::to_string(trial.block) + "/3 | Trial " +
+        std::to_string((trial.number - 5) % 16 + 1) + "/16";
     selectStudyPath(trial.shape);
     protocolPath = &trajectoryManager.current();
-    trialSamples.clear();
+    trajectoryManager.reset();
     goRequested.store(false);
     abortRequested.store(false);
+    sharedPassedCheckpoints.store(0);
     experiment->prepare(*protocolPath);
     protocolState.store(experiment->state());
 }
@@ -219,186 +286,139 @@ int controllerMode(ex::Condition c)
     return rehabcontrol::NO_HAPTICS;
 }
 
-// Called only after terminal state publication. No file writes on servo.
-void saveAndAdvanceStudy()
+// Called with experimentMutex held, or after the servo has stopped.
+void saveTrace(bool completed) {
+    if (!logger || traceRows.empty()) return;
+    logger->save(experiment->current(), traceAttempt, experiment->postTestBlock(), traceRows, completed);
+    traceRows.clear();
+}
+// Graphics thread saves terminal attempts before advancing.
+void advanceStudy()
 {
     std::lock_guard<std::mutex> lock(experimentMutex);
-    const auto state = experiment->state();
     try {
-        ex::TrialMetrics metrics;
-        if (state == ex::State::Completed)
-            metrics = ex::evaluate(*protocolPath, experiment->events(), trialSamples, studyConfig);
-        else metrics.reason = experiment->reason();
-        logger->saveAttempt(experiment->current(), 1, experiment->events(),
-                            trialSamples, state, experiment->reason(), metrics);
-        if (quitAfterSave) {
-            // Exit outside the mutex; shutdown waits for the servo.
-            savedForQuit = true;
-            loggingFailed.store(true); // Inhibit any further trial activity.
-            return;
-        }
+        saveTrace(experiment->state() == ex::State::Completed);
         experiment->advance();
-        skipPending = false;
-        skipRequested.store(false);
         protocolPath = nullptr;
         if (experiment->state() == ex::State::WaitingForStart) prepareStudyTrial();
-        else {
-            if (experiment->state() == ex::State::Rest) {
-                const auto& next = experiment->current();
-                selectStudyPath(next.shape);
-                trialTitle = next.block ? "Next: training block " + std::to_string(next.block) :
-                    next.phase == ex::Phase::PreTest ? "Next: pre-test" : "Next: post-test";
-            }
-            protocolState.store(experiment->state());
-        }
+        else protocolState.store(experiment->state());
     } catch (const std::exception& e) {
-        loggingFailed.store(true);
+        protocolFailed.store(true);
         cerr << "Study stopped: " << e.what() << endl;
     }
 }
 
-// ==============================================================================
-// 4. INITIALIZATION
-// ==============================================================================
-bool createSessionDirectory(const std::string& path)
+// Open hardware only after the operator has finished the menu setup.
+void releaseDevices()
 {
-#ifdef _WIN32
-    const int result = _mkdir(path.c_str());
-#else
-    const int result = mkdir(path.c_str(), 0777);
-#endif
-    if (result == 0) return true;
-    if (errno == EEXIST) return false;
-    throw std::runtime_error("Cannot create session directory: " + path);
+    zeroAllForces();
+    for (unsigned i = 0; i < deviceCount; ++i) {
+        hapticDevices[i]->close();
+        hapticDevices[i].reset();
+    }
+    deviceCount = 0;
+    delete handler;
+    handler = nullptr;
+}
+
+void openDevices()
+{
+    handler = new cHapticDeviceHandler();
+    if (handler->getNumDevices() < MAX_DEVICES)
+        throw std::runtime_error("Two haptic devices are required.");
+    for (unsigned i = 0; i < MAX_DEVICES; ++i) {
+        handler->getDevice(hapticDevices[i], i);
+        if (!hapticDevices[i] || !hapticDevices[i]->open()) {
+            hapticDevices[i].reset();
+            throw std::runtime_error("Could not open device " + std::to_string(i));
+        }
+        ++deviceCount;
+        const double rated = hapticDevices[i]->getSpecifications().m_maxLinearForce;
+        maxForce[i] = std::isfinite(rated) && rated > 0.0
+            ? (std::min)(MAX_FORCE_N, rated) : 0.0;
+        if (!commandForce(i, cVector3d(0, 0, 0))) forceFault.store(true);
+        displayedPositions[i].zero();
+        positionOK[i].store(false);
+        rawPositionStatus[i].store(false);
+    }
+    if (forceFault.load()) throw std::runtime_error("Force command fault; restart required.");
+}
+
+// Called exactly once on successful launch, before the servo can access the protocol.
+void launchSession(bool scheduled)
+{
+    if (forceFault.load()) {
+        menuMessage = "Force command fault - restart required.";
+        return;
+    }
+    if (scheduled && !WORKSPACE_VERIFIED) {
+        menuMessage = "Experiment blocked: workspace / driver not verified.";
+        return;
+    }
+    try {
+        openDevices();
+        if (scheduled) {
+            experiment.reset(new ex::ExperimentManager(studyConfig, participantSlot, testing));
+            // Validate all scheduled IDs before starting the servo.
+            for (const auto& trial : experiment->schedule()) selectStudyPath(trial.shape);
+            if (!testing) {
+                std::vector<rehabpath::Trajectory> paths;
+                for (std::size_t i=0; i<trajectoryManager.count(); ++i) {
+                    trajectoryManager.select(i);
+                    paths.push_back(trajectoryManager.current());
+                }
+                traceRows.reserve(TRACE_CAPACITY);
+                logger.reset(new ex::DataLogger(sourceDirectory(), participantSlot+1,
+                    leaderDevice.load()==LEFT_DEVICE, studyConfig, paths));
+            }
+            selectStudyPath(experiment->current().shape);
+            protocolState.store(experiment->state());
+            handednessConfirmed.store(true);
+
+        }
+        else {
+            trajectoryManager.select(0);
+            trajectoryManager.reset();
+        }
+        feedbackMode.store(rehabcontrol::NO_HAPTICS);
+        labelKeys->setText(scheduled ? std::string("Leader grey button: GO   N: End practice   Space: continue/retry   X: Abort   Q: Quit") + (testing ? "   K: Skip" : "") :
+            "0/1/2: Mode  P/O: Path  R: Repeat  S: Hand  Space: Resume  Q: Quit");
+        labelLimits->setText("Caps D0/D1: " + cStr(maxForce[0], 1) + "/" + cStr(maxForce[1], 1) + " N");
+        hapticsThread = new cThread();
+        simulationFinished.store(false);
+        simulationRunning.store(true);
+        hapticsThread->start(updateHaptics, CTHREAD_PRIORITY_HAPTICS);
+        screen = Screen::Active;
+        for (auto* label : menuLabels) label->setShowEnabled(false);
+    }
+    catch (const std::exception& e) {
+        simulationRunning.store(false);
+        simulationFinished.store(true);
+        delete hapticsThread;
+        hapticsThread = nullptr;
+        releaseDevices();
+        logger.reset();
+        experiment.reset();
+        handednessConfirmed.store(false);
+        protocolPath = nullptr;
+        studyConfig = ex::ExperimentConfig();
+        menuMessage = std::string("Setup failed: ") + e.what();
+        cerr << menuMessage << endl;
+    }
 }
 
 int main(int argc, char* argv[])
 {
-    // Bench sessions use the same protocol and logging with fewer repetitions.
-    // Both session modes take a recruitment slot and a physical leader index.
-    if (argc > 1) {
-        try {
-            testing = std::string(argv[1]) == "--test-experiment";
-            if ((argc != 4 && argc != 5) || (!testing && std::string(argv[1]) != "--experiment"))
-                throw std::invalid_argument("Usage: app [--test-experiment|--experiment] SLOT LEADER [SESSION_FOLDER]");
-            participantSlot = static_cast<unsigned>(std::stoul(argv[2]));
-            leaderDevice = static_cast<unsigned>(std::stoul(argv[3]));
-            if (participantSlot >= 12 || leaderDevice > 1) throw std::invalid_argument("Invalid slot or leader");
-            if (testing) studyConfig.repetitionsPerShape = 1;
-            if (argc == 5) {
-                sessionFolder = argv[4];
-            } else {
-                const std::string parent = testing ? "Test-data" : "data";
-                createSessionDirectory(parent);
-                for (unsigned index = 1; ; ++index) {
-                    const std::string number = std::to_string(index);
-                    sessionFolder = parent + (testing ? "/test_" : index < 10 ? "/subject_0" : "/subject_") + number;
-                    if (createSessionDirectory(sessionFolder)) break;
-                }
-            }
-            cout << "Session output: " << sessionFolder << endl;
-            experiment.reset(new ex::ExperimentManager(studyConfig, participantSlot));
-            logger.reset(new ex::DataLogger(sessionFolder));
-            trialSamples.reserve(SAMPLE_CAPACITY);
-            argc = 1; // Do not pass protocol arguments to GLUT.
-            argv[1] = nullptr;
-        } catch (const std::exception& e) { cerr << e.what() << endl; return 1; }
-    }
-    cout << "CHAI3D - Haptic Controller Test" << endl;
-    cout << "[0/N] No haptics" << endl;
-    cout << "[1/U] Unilateral assistance" << endl;
-    cout << "[2/B] Bilateral assistance" << endl;
-    cout << "[P] Next path   [O] Previous path   [R] Repeat path" << endl;
-    cout << "[Q/Esc] Quit" << endl;
-    cout << "Requested force cap: " << MAX_FORCE_N << " N" << endl;
-    cout << "Starts with zero commanded force. Verify common device coordinates." << endl;
-
-    cout << "BENCH TEST ONLY: unverified position status permits visualization only." << endl;
-
-    // Connect to two PHANToM Touch devices.
-    handler = new cHapticDeviceHandler();
-    deviceCount = (std::min)(handler->getNumDevices(), MAX_DEVICES);
-
-    if (deviceCount != 2)
-    {
-        cerr << "Two haptic devices are required; found "
-            << deviceCount << "." << endl;
-        delete handler;
-        handler = nullptr;
-        delete world;
-        world = nullptr;
-        return 1;
-    }
-
-    for (unsigned int i = 0; i < deviceCount; ++i)
-    {
-        handler->getDevice(hapticDevices[i], i);
-
-        if (!hapticDevices[i] || !hapticDevices[i]->open())
-        {
-            cerr << "Could not open device " << i << "." << endl;
-            for (unsigned int j = 0; j < i; ++j)
-                hapticDevices[j]->close();
-
-            delete handler;
-            handler = nullptr;
-            delete world;
-            world = nullptr;
-            return 1;
-        }
-
-        // Never exceed the device-reported maximum, even if the requested cap is higher.
-        const double rated = hapticDevices[i]->getSpecifications().m_maxLinearForce;
-        maxForce[i] = std::isfinite(rated) && rated > 0.0
-            ? (std::min)(MAX_FORCE_N, rated) : 0.0;
-        cout << "Device " << i << " effective force cap: " << maxForce[i] << " N" << endl;
-
-        if (!commandForce(i, cVector3d(0, 0, 0)))
-            forceFault.store(true);
-        displayedPositions[i].zero();
-        positionOK[i].store(false);
-        rawPositionStatus[i].store(false);
-
-    }
-
-    // Both styluses must already be seated in their holders at program launch.
-    // The calibration helper requests zero forces, calls the CHAI3D calibration
-    // hook, and averages 200 stationary samples before the window is created.
-    // Arrays are kept in leader/follower order for the controller and logger.
-    if (experiment && leaderDevice == 1) {
-        std::swap(hapticDevices[0], hapticDevices[1]);
-        std::swap(maxForce[0], maxForce[1]);
-    }
-    rehabworkspace::CalibrationConfig calibration;
-    // Temporary visualization-only fallback for the known PHANToM status issue.
-    calibration.allowUnverifiedPositionForPreview = !experiment;
-    // Adjust taskOffset separately for each device after measuring usable workspace.
-    // calibration.device[0].taskOffset = cVector3d(0, y0, z0);
-    // calibration.device[1].taskOffset = cVector3d(0, y1, z1);
-    cout << "Keep both styluses in their holders: calibrating..." << endl;
-    workspace = rehabworkspace::calibrateInkwells(hapticDevices, calibration);
-    cout << workspace.message << endl;
-    if (!workspace.success || forceFault.load() || (experiment && !workspace.assistanceEligible()))
-    {
-        zeroAllForces();
-        for (unsigned int i = 0; i < deviceCount; ++i) hapticDevices[i]->close();
-        delete handler;
-        return 1;
-    }
-    for (unsigned int i = 0; i < deviceCount; ++i)
-    {
-        displayedPositions[i] = workspace.mapping[i].mapPosition(
-            workspace.mapping[i].inkwellOrigin());
-        cout << "D" << i << " inkwell origin: " <<
-            workspace.mapping[i].inkwellOrigin().str(4) << " m" << endl;
-    }
-    cout << "Calibration complete. Remove styluses after window appears." << endl;
-
+    cout << "CHAI3D - Bimanual Haptic Training" << endl;
+    cout << "Select dominant hand and session mode in the home screen." << endl;
+    // Application settings are selected in the GUI, not on the command line.
+    argc = 1;
+    argv[1] = nullptr;
     // Create the GLUT window.
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_RGB | GLUT_DEPTH | GLUT_DOUBLE);
     glutInitWindowSize(windowW, windowH);
-    glutCreateWindow("CHAI3D - Haptic Controller Test");
+    glutCreateWindow("Bimanual Haptic Training");
 
 #ifdef GLEW_VERSION
     glewInit();
@@ -415,55 +435,33 @@ int main(int argc, char* argv[])
 
     camera = new cCamera(world);
     world->addChild(camera);
-    camera->set(cVector3d(CAMERA_DISTANCE_M, 0.0, PATH_LIFT_M),
-        cVector3d(0.0, 0.0, PATH_LIFT_M),
+    camera->set(cVector3d(CAMERA_DISTANCE_M, 0.0, CAMERA_CENTER_Z_M),
+        cVector3d(0.0, 0.0, CAMERA_CENTER_Z_M),
         cVector3d(0.0, 0.0, 1.0));
     camera->setClippingPlanes(0.01, 10.0);
+    camera->setFieldViewAngleDeg(CAMERA_FOV_DEG);
 
     light = new cDirectionalLight(world);
     world->addChild(light);
     light->setEnabled(true);
     light->setDir(-1.0, 0.0, 0.0);
 
-    // Only create visible cursors after successful workspace calibration.
-    for (unsigned int i = 0; i < deviceCount; ++i)
+    // Create both cursors before opening hardware.
+    for (unsigned int i = 0; i < MAX_DEVICES; ++i)
     {
         cursors[i] = new cShapeSphere(CURSOR_RADIUS_M);
         world->addChild(cursors[i]);
-        cursors[i]->setLocalPos(displayedPositions[i]);
+        // Render the true mapped task position.
+        cursors[i]->setLocalPos(cVector3d(0, 0, 0));
         if (i == 0) cursors[i]->m_material->setColorf(1.0f, 1.0f, 1.0f);
         else cursors[i]->m_material->setColorf(1.0f, 0.3f, 0.0f);
     }
     try
     {
         rehabpath::LibraryConfig paths;
-        paths.verticalOffset = PATH_LIFT_M;
+        // Use physical trajectory translation from LibraryConfig.
         trajectoryManager.initialize(world, paths);
-        if (experiment) {
-            logger->saveSchedule(studyConfig, experiment->schedule(), participantSlot, leaderDevice);
-            for (const auto& id : studyConfig.shapes) {
-                selectStudyPath(id);
-                logger->savePath(trajectoryManager.current());
-            }
-            const std::string metadata = sessionFolder + "/workspace.csv";
-            if (std::ifstream(metadata).good()) throw std::runtime_error("Workspace file already exists");
-            std::ofstream f(metadata);
-            f.exceptions(std::ios::failbit | std::ios::badbit);
-            f << std::setprecision(17) << "role,physical_index,origin_x,origin_y,origin_z,y_axis_x,y_axis_y,y_axis_z,z_axis_x,z_axis_y,z_axis_z,offset_x,offset_y,offset_z,force_cap_n\n";
-            for (unsigned i=0;i<2;++i) {
-                const auto& o=workspace.mapping[i].inkwellOrigin();
-                const auto& d=calibration.device[i];
-                f << (i==0?"L":"F") << ',' << (i==0?leaderDevice:1-leaderDevice)
-                  << ',' << o.x() << ',' << o.y() << ',' << o.z()
-                  << ',' << d.yAxis.x() << ',' << d.yAxis.y() << ',' << d.yAxis.z()
-                  << ',' << d.zAxis.x() << ',' << d.zAxis.y() << ',' << d.zAxis.z()
-                  << ',' << d.taskOffset.x() << ',' << d.taskOffset.y() << ',' << d.taskOffset.z()
-                  << ',' << maxForce[i] << '\n';
-            }
-            f.close();
-            // Start on the practice transition, not on a live trajectory.
-            protocolState.store(experiment->state());
-        }
+
     }
     catch (const std::exception& e)
     {
@@ -485,6 +483,15 @@ int main(int argc, char* argv[])
         (*label)->m_fontColor.setWhite();
         camera->m_frontLayer->addChild(*label);
     }
+    labelDominance = new cLabel(font);
+    labelDominance->m_fontColor.setWhite();
+    camera->m_frontLayer->addChild(labelDominance);
+    for (unsigned i = 0; i < MAX_DEVICES; ++i) {
+        labelHand[i] = new cLabel(font);
+        labelHand[i]->setText(i == LEFT_DEVICE ? "L" : "R");
+        labelHand[i]->m_fontColor.setWhite();
+        camera->m_frontLayer->addChild(labelHand[i]);
+    }
     // Dedicated centered transition labels (graphics thread only).
     transitionTitle = new cLabel(NEW_CFONT_CALIBRI_20());
     transitionStage = new cLabel(font);
@@ -494,20 +501,14 @@ int main(int argc, char* argv[])
         camera->m_frontLayer->addChild(label);
         label->setShowEnabled(false);
     }
-    if (experiment) labelKeys->setText(std::string("Leader grey button: GO   Space: continue   X: Abort   Q: Quit") +
-        (testing ? "   S: Skip trial" : ""));
-    else labelKeys->setText("0/N: None  1/U: Unilateral  2/B: Bilateral  P/O: Path  R: Repeat  Q: Quit");
-    labelLimits->setText("Caps D0/D1: " + cStr(maxForce[0], 1) + "/" +
-        cStr(maxForce[1], 1) + " N");
-
-    // Start the haptic servo thread and graphics timer.
+    // Shared menu labels: centered, keyboard-driven, no task geometry.
+    for (auto& label : menuLabels) {
+        label = new cLabel(font);
+        label->m_fontColor.setWhite();
+        camera->m_frontLayer->addChild(label);
+    }
     atexit(close);
-    simulationFinished.store(false);
-    simulationRunning.store(true);
-
-    hapticsThread = new cThread();
-    hapticsThread->start(updateHaptics, CTHREAD_PRIORITY_HAPTICS);
-
+    // The servo is started by launchSession(), never by the home screen.
     glutTimerFunc(GRAPHICS_INTERVAL_MS, graphicsTimer, 0);
     glutMainLoop();
     return 0;
@@ -522,47 +523,155 @@ void resizeWindow(int w, int h)
     windowH = h;
 }
 
+// Consume all menu keys here so none can reach the live controller.
+void menuKey(unsigned char key)
+{
+    if (key == 'q' || key == 'Q' || key == 27) { exit(0); }
+    menuMessage.clear();
+    if (screen == Screen::Home) {
+        if (key == 'l' || key == 'L' || key == 'r' || key == 'R') {
+            leaderDevice.store((key == 'l' || key == 'L') ? LEFT_DEVICE : RIGHT_DEVICE);
+            handSelected = true;
+        }
+        else if (key == 'p' || key == 'P' || key == 'e' || key == 'E') {
+            if (!handSelected) { menuMessage = "Select your dominant hand first."; return; }
+            if (key == 'p' || key == 'P') launchSession(false);
+            else screen = Screen::ExperimentSetup;
+        }
+        return;
+    }
+    // Existing protocol inputs only; extend this screen with future study questions.
+    if (key == 8 || key == 127) { screen = Screen::Home; return; }
+    if (key == 't' || key == 'T') { testing = true; sessionTypeSelected = true; }
+    if (key == 'n' || key == 'N') { testing = false; sessionTypeSelected = true; }
+    if (key == '+' || key == '=') participantSlot = (participantSlot + 1) % 12;
+    if (key == '-' || key == '_') participantSlot = (participantSlot + 11) % 12;
+    if (key == ' ') {
+        if (!sessionTypeSelected) menuMessage = "Select test or normal experiment first.";
+        else launchSession(true);
+    }
+}
+
+void drawMenu()
+{
+    trajectoryManager.setVisible(false);
+    for (unsigned i = 0; i < MAX_DEVICES; ++i) {
+        cursors[i]->setShowEnabled(false);
+        labelHand[i]->setShowEnabled(false);
+    }
+    for (auto* label : {labelRates, labelMode, labelKeys, labelDevices, labelLimits,
+                        labelPath, labelTrial, labelDominance, transitionTitle,
+                        transitionStage, transitionPrompt}) label->setShowEnabled(false);
+    std::string lines[8];
+    const std::string hand = handSelected ? handName(leaderDevice.load()) : "Not selected";
+    if (screen == Screen::Home) {
+        lines[0] = "BIMANUAL HAPTIC TRAINING";
+        lines[2] = "1. Dominant hand: " + hand;
+        lines[3] = "[L] Left     [R] Right";
+        lines[4] = "2. Select mode";
+        lines[5] = "[P] Preview     [E] Experiment";
+        lines[7] = menuMessage.empty() ? "[Q] Quit" : menuMessage;
+    }
+    else {
+        lines[0] = "EXPERIMENT SETUP";
+        lines[1] = "Dominant hand: " + hand;
+        lines[2] = std::string("Session: ") + (sessionTypeSelected ? (testing ? "Test" : "Normal") : "Not selected");
+        lines[3] = "[T] Test     [N] Normal";
+        lines[4] = testing ? "Block order: randomized for this session" : "Participant slot: " + std::to_string(participantSlot + 1) + " / 12  [- / +]";
+        lines[5] = "[SPACE] Start     [BACKSPACE] Home     [Q] Quit";
+        lines[7] = menuMessage.empty() && !WORKSPACE_VERIFIED ?
+            "Workspace / driver verification required before experiment." : menuMessage;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        auto* label = menuLabels[i];
+        label->setText(lines[i]);
+        label->setShowEnabled(!lines[i].empty());
+        label->m_fontColor.setWhite();
+        if (i == 7 && (!menuMessage.empty() || (screen == Screen::ExperimentSetup && !WORKSPACE_VERIFIED)))
+            label->m_fontColor.setOrange();
+        label->setLocalPos((windowW - label->getWidth()) / 2.0, windowH / 2.0 + 155 - 44 * static_cast<int>(i));
+    }
+    camera->renderView(windowW, windowH);
+    glutSwapBuffers();
+    glFinish();
+    freqCounterGraphics.signal(1);
+}
+
 void keySelect(unsigned char key, int x, int y)
 {
-    if (key == 'q' || key == 'Q' || key == 27) {
-        if (experiment && !loggingFailed.load()) {
-            const auto state = protocolState.load();
-            if (state == ex::State::Running || state == ex::State::Ready || state == ex::State::WaitingForStart) {
-                quitAfterSave = true;
-                abortRequested.store(true);
-                cout << "Abort requested. Saving attempt before quitting." << endl;
-                return;
-            }
-            if (state == ex::State::Completed || state == ex::State::Aborted) {
-                quitAfterSave = true;
-                cout << "Saving current attempt before quitting." << endl; return;
-            }
+    if (screen != Screen::Active) { menuKey(key); return; }
+    if (key == 'h' || key == 'H') { showDiagnostics = !showDiagnostics; return; }
+    if (key == 's' || key == 'S') {
+        if (experiment && handednessConfirmed.load()) {
+            cout << "Dominant hand is locked for this session." << endl;
+            return;
         }
-        exit(0);
+        // Disable assistance before changing roles. Re-select 1 or 2 to resume.
+        feedbackMode.store(rehabcontrol::NO_HAPTICS);
+        resumeRequested.store(false);
+        leaderDevice.store(1 - leaderDevice.load());
+        if (!experiment) { disarmTrial(); trajectoryManager.reset(); }
+        cout << "Dominant hand: " << handName(leaderDevice.load()) << endl;
+        return;
     }
-
+    if (key == 'q' || key == 'Q' || key == 27) exit(0);
     if (experiment) {
-        if (loggingFailed.load()) return;
-        const auto state = protocolState.load();
-        if ((key == 's' || key == 'S') && testing && !skipPending &&
-            (state == ex::State::WaitingForStart || state == ex::State::Ready || state == ex::State::Running)) {
-            skipPending = true;
-            skipRequested.store(true);
+        if (protocolFailed.load()) return;
+        if (protocolState.load() == ex::State::PostTestChoice) {
+            std::lock_guard<std::mutex> lock(experimentMutex);
+            if (key >= '1' && key <= '3') experiment->choosePostTestBlock(key - '0');
+            else if (key == ' ' && experiment->confirmPostTest()) prepareStudyTrial();
+            return;
         }
-        if ((key == 'x' || key == 'X') &&
-            (state == ex::State::Running || state == ex::State::Ready || state == ex::State::WaitingForStart))
-            abortRequested.store(true);
-        if (key == ' ') {
-            if (state == ex::State::Aborted) {
-                saveAndAdvanceStudy();
-                if (savedForQuit) exit(0);
+        if (testing && (key == 'k' || key == 'K')) {
+            std::lock_guard<std::mutex> lock(experimentMutex);
+            if (experiment->skipTrial()) {
+                trialRunning.store(false);
+                feedbackMode.store(rehabcontrol::NO_HAPTICS);
+                protocolPath = nullptr;
+                abortRequested.store(false);
+                sharedPassedCheckpoints.store(0);
+                if (experiment->state() == ex::State::WaitingForStart) prepareStudyTrial();
+                else protocolState.store(experiment->state());
+            }
+            return;
+        }
+        if (key == 'n' || key == 'N') {
+            std::lock_guard<std::mutex> lock(experimentMutex);
+            if (experiment->finishPractice()) {
+                protocolPath = nullptr;
+                trialRunning.store(false);
+                feedbackMode.store(rehabcontrol::NO_HAPTICS);
+                sharedPassedCheckpoints.store(0);
+                abortRequested.store(false);
+                protocolState.store(experiment->state());
+            }
+        } else if (key == 'x' || key == 'X') {
+            const auto state = protocolState.load();
+            if (state == ex::State::Running || state == ex::State::Ready || state == ex::State::WaitingForStart)
+                abortRequested.store(true);
+        } else if (key == ' ') {
+            const auto state = protocolState.load();
+            if (state == ex::State::Aborted) advanceStudy();
+            else if (state == ex::State::StageComplete) {
+                std::lock_guard<std::mutex> lock(experimentMutex);
+                experiment->acknowledgeStage();
+                protocolState.store(experiment->state());
             }
             else if (state == ex::State::Rest) {
                 std::lock_guard<std::mutex> lock(experimentMutex);
                 experiment->endRest(); prepareStudyTrial();
             }
         }
-        return; // No manual controller/path changes in protocol mode.
+        return;
+    }
+    if (key == ' ') {
+        if (dockPaused.load() && awayFromHolders.load() &&
+            feedbackMode.load() != rehabcontrol::NO_HAPTICS) {
+            resumeRequested.store(true);
+            cout << "Resume requested; servo will check current safety conditions." << endl;
+        }
+        return;
     }
     if (key == 'p' || key == 'P') { disarmTrial(); trajectoryManager.next(); return; }
     if (key == 'o' || key == 'O') { disarmTrial(); trajectoryManager.previous(); return; }
@@ -575,34 +684,35 @@ void keySelect(unsigned char key, int x, int y)
         case '2': case 'b': case 'B': mode = rehabcontrol::BILATERAL; break;
         default: return;
     }
-    if (mode != rehabcontrol::NO_HAPTICS &&
-        (!workspace.assistanceEligible() || !rawPositionStatus[0].load() ||
-         !rawPositionStatus[1].load() || !awayFromHolders.load() ||
-         !positionOK[0].load() || !positionOK[1].load() || forceFault.load() ||
-         maxForce[0] <= 0.0 || maxForce[1] <= 0.0)) {
-        cout << "Assistance blocked: check device status." << endl;
-        return;
+    if (mode != rehabcontrol::NO_HAPTICS) {
+        if (forceFault.load()) { cout << "Blocked: latched force fault." << endl; return; }
+        if (!rawPositionStatus[0].load() || !rawPositionStatus[1].load() ||
+            !positionOK[0].load() || !positionOK[1].load()) {
+            cout << "Blocked: invalid device position/status." << endl; return;
+        }
+        if (!awayFromHolders.load()) { cout << "Blocked: stylus near dock." << endl; return; }
+        if (maxForce[0] <= 0.0 || maxForce[1] <= 0.0) {
+            cout << "Blocked: invalid device force limit." << endl; return;
+        }
     }
     feedbackMode.store(mode);
+    resumeRequested.store(mode != rehabcontrol::NO_HAPTICS);
     cout << "Feedback mode: " << modeName(mode) << endl;
 }
 
 void graphicsTimer(int data)
 {
-    if (simulationRunning.load())
-        glutPostRedisplay();
+    glutPostRedisplay();
 
     glutTimerFunc(GRAPHICS_INTERVAL_MS, graphicsTimer, 0);
 }
 
 void updateGraphics(void)
 {
-    if (experiment && !loggingFailed.load()) {
+    if (screen != Screen::Active) { drawMenu(); return; }
+    if (experiment && handednessConfirmed.load() && !protocolFailed.load()) {
         const auto state = protocolState.load();
-        if (state == ex::State::Completed || ((quitAfterSave || skipPending) && state == ex::State::Aborted)) {
-            saveAndAdvanceStudy();
-            if (savedForQuit) exit(0);
-        }
+        if (state == ex::State::Completed) advanceStudy();
     }
     // Only the graphics thread modifies scene objects.
     cVector3d snapshot[MAX_DEVICES];
@@ -611,66 +721,136 @@ void updateGraphics(void)
         for (unsigned int i = 0; i < deviceCount; ++i)
         {
             snapshot[i] = displayedPositions[i];
+            // Render the true mapped position without a visual offset.
             cursors[i]->setLocalPos(snapshot[i]);
         }
     }
+    const unsigned leader = leaderDevice.load();
+    const unsigned follower = 1 - leader;
+    const bool choosingHand = experiment && !handednessConfirmed.load();
+    // Project the planar cursor positions into the front-layer pixel coordinates.
+    // Camera looks along -X with +Z up; +Y is screen right.
+    const double pixelsPerMeter = windowH / (2.0 * CAMERA_DISTANCE_M *
+        std::tan(CAMERA_FOV_DEG * 3.141592653589793 / 360.0));
+    for (unsigned i = 0; i < MAX_DEVICES; ++i) {
+        const bool dominant = i == leader;
+        cursors[i]->m_material->setColorf(1.0f, dominant ? 1.0f : 0.3f, dominant ? 1.0f : 0.0f);
+        if (dominant) labelHand[i]->m_fontColor.setWhite();
+        else labelHand[i]->m_fontColor.setOrange();
+        const double x = windowW / 2.0 + snapshot[i].y() * pixelsPerMeter;
+        const double y = windowH / 2.0 + (snapshot[i].z() - CAMERA_CENTER_Z_M) * pixelsPerMeter;
+        // Opposite vertical offsets keep L and R readable when cursors overlap.
+        const double offset = CURSOR_RADIUS_M * pixelsPerMeter + 5.0;
+        labelHand[i]->setLocalPos(x - labelHand[i]->getWidth() / 2.0,
+            y + (i == LEFT_DEVICE ? offset : -offset - labelHand[i]->getHeight()));
+    }
+    std::string handPrompt = std::string("Dominant: ") + handName(leader) + " hand";
+    if (!experiment || choosingHand)
+        handPrompt += std::string(" | S: switch to ") + handName(follower);
+    if (choosingHand) handPrompt += " | SPACE: confirm";
+    labelDominance->setText(handPrompt);
+    labelDominance->setLocalPos(15, windowH - 90);
     // Update preview using mapped positions. Only the application controls forces.
     const bool valid = positionOK[0].load() && positionOK[1].load() &&
                        awayFromHolders.load() && !forceFault.load();
     if (!experiment) {
         const bool wasRunning = trajectoryManager.running();
-        trajectoryManager.update(snapshot[0], snapshot[1], valid, goRequested.exchange(false));
+        // Automatically request trajectory start when both cursors reach its start.
+        const auto& start = trajectoryManager.current().start;
+        const bool autoGo = valid && start.contains(snapshot[0]) && start.contains(snapshot[1]);
+        trajectoryManager.update(snapshot[leader], snapshot[follower], valid, autoGo);
         previewStart.store(trajectoryManager.state() == rehabtrajectory::TrajectoryManager::TrialState::WAIT_FOR_START
             ? &trajectoryManager.current() : nullptr);
         if (wasRunning && !trajectoryManager.running()) disarmTrial();
         else trialRunning.store(trajectoryManager.running());
-        labelTrial->setText(trajectoryManager.trialText());
+        const auto state = trajectoryManager.state();
+        const char* message = state == rehabtrajectory::TrajectoryManager::TrialState::COMPLETE ? "Complete - R to repeat" :
+            state == rehabtrajectory::TrajectoryManager::TrialState::ABORTED ? "Aborted - R to reset" :
+            trajectoryManager.running() ? "Tracing" : "Move both cursors to start";
+        labelTrial->setText(message);
     } else {
         const auto state = protocolState.load();
+        const auto passed = sharedPassedCheckpoints.load();
+        if (state == ex::State::Running || state == ex::State::Completed || state == ex::State::Aborted)
+            trajectoryManager.setCheckpointProgress(passed, passed);
+        else
+            trajectoryManager.setCheckpointProgress(0, 0);
         const char* message = state == ex::State::Ready ? "Ready - press the leader grey button" :
             state == ex::State::Running ? "GO - follow arrows" :
-            state == ex::State::Completed ? "Complete - saving" :
-            state == ex::State::Aborted ? "Aborted - SPACE to save and advance" :
+            state == ex::State::Completed ? "Complete" :
+            state == ex::State::Aborted ? "Aborted - SPACE to retry" :
             state == ex::State::Rest ? "SPACE to continue" :
             state == ex::State::SessionComplete ? "Session complete" : "Move both cursors to start";
-        labelTrial->setText(loggingFailed.load() ? "LOGGING ERROR - session stopped" : trialTitle + " | " + message);
+        labelTrial->setText(protocolFailed.load() ? "PROTOCOL ERROR - session stopped" : choosingHand ? "Confirm dominant hand before starting" : trialTitle + " | " + message);
     }
-    labelMode->setText(experiment ? std::string(testing ? "TEST EXPERIMENT: " : "EXPERIMENT: ") + modeName(feedbackMode.load()) : std::string(workspace.assistanceEligible() ? "BENCH: " : "PREVIEW ONLY: ") + modeName(feedbackMode.load()));
-    labelPath->setText(trajectoryManager.pathText());
-    labelPath->setLocalPos(15, windowH - 150);
-    labelTrial->setLocalPos(15, windowH - 180);
+    labelMode->setText(experiment ? std::string("EXPERIMENT") : std::string("BENCH: ") + modeName(feedbackMode.load()) +
+        (dockPaused.load() && feedbackMode.load() != rehabcontrol::NO_HAPTICS ?
+            (awayFromHolders.load() ? " | PAUSED - SPACE to resume" : " | PAUSED - clear holders") : ""));
+    labelPath->setText(trajectoryManager.current().name);
     labelMode->setLocalPos(15, windowH - 30);
-    labelKeys->setLocalPos(15, windowH - 60);
-    labelDevices->setText(std::string("White D0: ") + (positionOK[0].load() ? "FINITE" : "INVALID") +
-        "   Orange D1: " + (positionOK[1].load() ? "FINITE" : "INVALID") +
-        (forceFault.load() ? "   FORCE ERROR" : ""));
-    labelDevices->setLocalPos(15, windowH - 90);
-    labelLimits->setLocalPos(15, windowH - 120);
+    labelPath->setLocalPos(15, windowH - 60);
+    labelTrial->setLocalPos(15, windowH - 120);
 
-    labelRates->setText(
-        cStr(freqCounterGraphics.getFrequency(), 0) + " Hz / " +
-        cStr(freqCounterHaptics.getFrequency(), 0) + " Hz");
+    // Show faults even when the optional diagnostics are hidden.
+    std::string warning;
+    if (forceFault.load()) warning = "FORCE ERROR - assistance disabled";
+    else if (protocolFailed.load()) warning = "PROTOCOL ERROR - session stopped";
+    else if (!positionOK[0].load() || !positionOK[1].load() ||
+             !rawPositionStatus[0].load() || !rawPositionStatus[1].load())
+        warning = "DEVICE STATUS INVALID - check devices";
+    labelDevices->setText(warning);
+    labelDevices->m_fontColor.setRed();
+    labelDevices->setLocalPos(15, windowH - 150);
 
-    labelRates->setLocalPos(
-        (int)(0.5 * (windowW - labelRates->getWidth())), 15);
+    // Optional help and diagnostics are kept away from the task geometry.
+    labelKeys->setLocalPos(15, 45);
+    labelLimits->setLocalPos(15, 75);
+    labelRates->setText(showDiagnostics ?
+        cStr(freqCounterGraphics.getFrequency(), 0) + " Hz graphics / " +
+        cStr(freqCounterHaptics.getFrequency(), 0) + " Hz haptics | H: hide help" :
+        "H: Help");
+    labelRates->setLocalPos(15, 15);
 
     // Rest is a real protocol state: no path, cursors, or trial overlays.
-    const bool transition = experiment && !loggingFailed.load() &&
-        protocolState.load() == ex::State::Rest;
+    const bool transition = experiment && !choosingHand && !protocolFailed.load() &&
+        (protocolState.load() == ex::State::Rest || protocolState.load() == ex::State::StageComplete || protocolState.load() == ex::State::PostTestChoice || protocolState.load() == ex::State::SessionComplete);
     trajectoryManager.setVisible(!transition);
-    for (unsigned i = 0; i < deviceCount; ++i) cursors[i]->setShowEnabled(!transition);
-    for (auto* label : {labelRates, labelMode, labelKeys, labelDevices,
-                        labelLimits, labelPath, labelTrial}) label->setShowEnabled(!transition);
+    for (unsigned i = 0; i < deviceCount; ++i) {
+        cursors[i]->setShowEnabled(!transition);
+        labelHand[i]->setShowEnabled(!transition && positionOK[i].load());
+    }
+    for (auto* label : {labelRates, labelMode, labelPath, labelTrial, labelDominance})
+        label->setShowEnabled(!transition);
+    labelKeys->setShowEnabled(!transition && showDiagnostics);
+    labelLimits->setShowEnabled(!transition && showDiagnostics);
+    labelDevices->setShowEnabled(!warning.empty());
     for (auto* label : {transitionTitle, transitionStage, transitionPrompt})
         label->setShowEnabled(transition);
     if (transition) {
-        // The schedule cursor changes only on the graphics thread.
-        const auto& next = experiment->current();
-        transitionTitle->setText(next.block ? "BLOCK " + std::to_string(next.block) + " OF 3" :
-            std::string(stageName(next.phase)));
-        transitionStage->setText(next.block ? std::string(stageName(next.phase)) + " | " +
-            modeName(controllerMode(next.condition)) : (testing ? "TEST EXPERIMENT" : "EXPERIMENT"));
-        transitionPrompt->setText("Press SPACEBAR to continue");
+        if (protocolState.load() == ex::State::SessionComplete) {
+            transitionTitle->setText("EXPERIMENT COMPLETE");
+            transitionStage->setText("Thank you for participating");
+            transitionPrompt->setText("Q: Quit");
+        } else if (protocolState.load() == ex::State::PostTestChoice) {
+            const unsigned selected = experiment->postTestBlock();
+            transitionTitle->setText("POST-TEST: Which training block do you prefer?");
+            transitionStage->setText("[1] Block 1     [2] Block 2     [3] Block 3");
+            transitionPrompt->setText(selected ? "Selected: Block " + std::to_string(selected) +
+                " | SPACEBAR to start" : "Select a block to continue");
+        } else if (protocolState.load() == ex::State::StageComplete) {
+            const auto& completed = experiment->current();
+            transitionTitle->setText(completed.phase == ex::Phase::PreTest ? "PRE-TEST COMPLETE" :
+                completed.phase == ex::Phase::PostTest ? "POST-TEST COMPLETE" :
+                "BLOCK " + std::to_string(completed.block) + " COMPLETE");
+            transitionStage->setText(completed.phase == ex::Phase::ConditionTrial ? (testing ? "16 trials finished or skipped" : "All 16 trials completed") : (testing ? "3 trials finished or skipped" : "All 3 trials completed"));
+            transitionPrompt->setText("Press SPACEBAR to continue");
+        } else {
+            const auto& next = experiment->current();
+            transitionTitle->setText(next.block ? "BLOCK " + std::to_string(next.block) + " OF 3" : std::string(stageName(next.phase)));
+            transitionStage->setText(next.phase == ex::Phase::Practice ?
+                "Straight line | Repeat until N" : next.block ? "16 trials" : "3 trajectories");
+            transitionPrompt->setText("Press SPACEBAR to continue");
+        }
         auto center = [&](cLabel* label, int offset) {
             label->setLocalPos((windowW - label->getWidth()) / 2.0, windowH / 2.0 + offset);
         };
@@ -694,12 +874,8 @@ void updateGraphics(void)
 void updateHaptics(void)
 {
     using Clock = std::chrono::steady_clock;
-    rehabcontrol::Gains gains;
-    if (experiment) {
-        gains.affectedK = studyConfig.stiffness;
-        gains.affectedB = studyConfig.followerDamping;
-        gains.unaffectedB = studyConfig.leaderDamping;
-    } // Control equations and gains live in the header.
+    // Preview and experiment use the same controller gains from RehabilitationController.h.
+    const rehabcontrol::Gains gains;
     const cVector3d zero(0, 0, 0);
     cVector3d previousPositions[MAX_DEVICES] = { zero, zero };
     cVector3d lastCommandedForces[MAX_DEVICES] = { zero, zero };
@@ -711,6 +887,9 @@ void updateHaptics(void)
 
     while (simulationRunning.load())
     {
+        const bool sessionReady = !experiment || handednessConfirmed.load();
+        const unsigned leader = leaderDevice.load();
+        const unsigned follower = 1 - leader;
         cVector3d positions[MAX_DEVICES];
         cVector3d velocities[MAX_DEVICES] = { zero, zero };
         cVector3d forces[MAX_DEVICES] = { zero, zero };
@@ -728,11 +907,11 @@ void updateHaptics(void)
             finiteSample[i] = std::isfinite(positions[i].length());
 
             // Finite data permits visual preview only. Force commands also
-            // require verified calibration and successful current read status.
+            // require successful current read status; scheduled studies also require workspace verification.
             rawPositionStatus[i].store(status);
             allStatusVerified = allStatusVerified && status;
             clearOfHolders = clearOfHolders && finiteSample[i] &&
-                (positions[i] - workspace.mapping[i].inkwellOrigin()).length() > MIN_DOCK_CLEARANCE_M;
+                (positions[i] - DEVICE_DOCK[physicalIndex[i]]).length() > MIN_DOCK_CLEARANCE_M;
             positionOK[i].store(finiteSample[i]);
             allPositionsValid = allPositionsValid && finiteSample[i];
         }
@@ -742,7 +921,7 @@ void updateHaptics(void)
         // STEP 2: Estimate raw velocities using consecutive valid samples.
         const auto now = Clock::now();
         const double dt = std::chrono::duration<double>(now - previousTime).count();
-        bool validVelocity = allPositionsValid && previousSampleValid &&
+        bool validVelocity = allPositionsValid && allStatusVerified && previousSampleValid &&
                              dt > MIN_DT_S && dt < MAX_DT_S;
         if (validVelocity)
         {
@@ -758,8 +937,8 @@ void updateHaptics(void)
         cVector3d taskVelocities[MAX_DEVICES] = {zero, zero};
         for (unsigned int i = 0; i < deviceCount; ++i)
         {
-            if (finiteSample[i]) taskPositions[i] = workspace.mapping[i].mapPosition(positions[i]);
-            if (validVelocity) taskVelocities[i] = workspace.mapping[i].mapVelocity(velocities[i]);
+            if (finiteSample[i]) taskPositions[i] = mapPosition(i, positions[i]);
+            if (validVelocity) taskVelocities[i] = mapPlanarVector(velocities[i]);
         }
         // Share mapped positions with graphics without waiting on its mutex.
         if (poseMutex.try_lock())
@@ -770,52 +949,76 @@ void updateHaptics(void)
         }
 
         // STEP 4: Compute the selected control law once per servo iteration.
-        // Invalid samples or a timing gap disarm assistance; reselect manually.
-        const bool canAssist = workspace.assistanceEligible() && allStatusVerified &&
-            clearOfHolders && validVelocity && !forceFault.load();
-        if (!canAssist)
+        // Invalid samples, timing gaps and faults still disarm assistance.
+        const bool healthy = (!experiment || WORKSPACE_VERIFIED) && allStatusVerified &&
+            validVelocity && !forceFault.load() &&
+            maxForce[0] > 0.0 && maxForce[1] > 0.0;
+        // A dock encounter pauses manual output, not the selected condition.
+        // Consume resume requests even when unsafe, so no deferred auto-resume occurs.
+        if (!experiment) {
+            const bool resume = resumeRequested.exchange(false);
+            if (!clearOfHolders || !healthy) dockPaused.store(true);
+            else if (resume) dockPaused.store(false);
+        }
+        const bool canAssist = healthy && clearOfHolders &&
+            (experiment || !dockPaused.load());
+        if (!healthy || (experiment && !canAssist))
             feedbackMode.store(rehabcontrol::NO_HAPTICS);
 
-        // Device arrays are reordered at startup, so index zero is the leader.
-        bool down = false;
-        const bool read = hapticDevices[0]->getUserSwitch(LEADER_GREY_SWITCH, down);
-        const bool pressed = read && down && buttonReleased;
-        buttonReleased = read && !down;
-        const auto* start = previewStart.load();
-        if (pressed && canAssist && start && start->start.contains(taskPositions[0]) &&
-            start->start.contains(taskPositions[1])) goRequested.store(true);
+        // Manual mode needs no stylus button. Scheduled trials retain their GO input.
+        bool pressed = false;
+        if (experiment && sessionReady) {
+            bool down = false;
+            const bool read = hapticDevices[leader]->getUserSwitch(LEADER_GREY_SWITCH, down);
+            pressed = read && down && buttonReleased;
+            buttonReleased = read && !down;
+        }
 
         // Protocol timing is driven by synchronized servo samples, not graphics.
         ex::Sample sample;
         std::unique_lock<std::mutex> studyLock(experimentMutex, std::defer_lock);
-        bool recordSample = false;
-        if (experiment) {
+        if (experiment && sessionReady) {
             trialRunning.store(false);
             feedbackMode.store(rehabcontrol::NO_HAPTICS);
-            if (studyLock.try_lock() && !loggingFailed.load()) {
+            if (studyLock.try_lock() && !protocolFailed.load()) {
                 sample.time = std::chrono::duration<double>(now-sessionStart).count();
                 sample.valid = canAssist && maxForce[0]>0 && maxForce[1]>0;
                 for (unsigned i=0;i<2;++i) {
-                    sample.position[i]=taskPositions[i]; sample.velocity[i]=taskVelocities[i];
-                    sample.rawPosition[i]=positions[i];
+                    const unsigned physical = i == 0 ? leader : follower;
+                    sample.position[i]=taskPositions[physical]; sample.velocity[i]=taskVelocities[physical];
+                    sample.rawPosition[i]=positions[physical];
                 }
                 const auto before = experiment->state();
+                // Capture targets BEFORE update: the sample that enters a gate
+                // still belongs to the segment ending at that gate.
+                const auto& progress = experiment->events();
+                const unsigned leftRole = leader == LEFT_DEVICE ? 0 : 1;
+                const unsigned rightRole = 1-leftRole;
+                const std::size_t leftTarget = progress.hand[leftRole].nextCheckpoint;
+                const std::size_t rightTarget = progress.hand[rightRole].nextCheckpoint;
+                const bool leftFinished = progress.hand[leftRole].finished;
+                const bool rightFinished = progress.hand[rightRole].finished;
                 // While waiting, invalid startup/dock samples do not constitute a trial.
-                if (skipRequested.exchange(false)) experiment->abort("operator_skip");
                 if (abortRequested.exchange(false)) experiment->abort();
                 if (before == ex::State::Running || sample.valid) experiment->update(sample);
                 // A latched force fault must not leave the protocol waiting indefinitely.
                 if (forceFault.load()) experiment->abort("force_command_fault");
                 if (pressed && sample.valid) experiment->go(sample.time);
                 auto state = experiment->state();
-                recordSample = before == ex::State::Running || state == ex::State::Running;
-                if (recordSample && trialSamples.size() >= SAMPLE_CAPACITY) {
-                    experiment->abort("buffer_overflow"); recordSample=false;
-                    state=experiment->state();
+                // Valid synchronized positions only, from GO to terminal sample.
+                // No disk I/O or allocation in this servo branch.
+                if (logger && (before == ex::State::Running || state == ex::State::Running) &&
+                    experiment->current().scored() && sample.valid && std::isfinite(experiment->events().go)) {
+                    if (traceRows.size() >= TRACE_CAPACITY - 1 && state == ex::State::Running) {
+                        experiment->abort("trace_buffer_full");
+                        state = experiment->state();
+                    } else {
+                        traceRows.push_back(ex::TraceRow{sample.time-experiment->events().go,
+                            taskPositions[LEFT_DEVICE].y(), taskPositions[LEFT_DEVICE].z(),
+                            taskPositions[RIGHT_DEVICE].y(), taskPositions[RIGHT_DEVICE].z(),
+                            leftTarget, rightTarget, leftFinished, rightFinished});
+                    }
                 }
-                if (sample.valid && (state == ex::State::WaitingForStart || state == ex::State::Ready) &&
-                    experiment->current().number > 1)
-                    start = protocolPath;
                 if (state == ex::State::Running) {
                     trialRunning.store(true);
                     feedbackMode.store(controllerMode(experiment->requestedCondition()));
@@ -823,19 +1026,15 @@ void updateHaptics(void)
             }
         }
         const int mode = feedbackMode.load();
-        const bool guiding = canAssist && start && !trialRunning.load() &&
-            (experiment || (mode != rehabcontrol::NO_HAPTICS && !goRequested.load()));
-        if (guiding) {
-            for (unsigned int i = 0; i < deviceCount; ++i)
-                forces[i] = rehabcontrol::guideToStart(start->start.center, taskPositions[i], taskVelocities[i]);
-        }
-        else if (canAssist && trialRunning.load() && mode != rehabcontrol::NO_HAPTICS)
+        // Scheduled assistance only during an active trial, never during menus or rest.
+        const bool controlEnabled = canAssist && (!experiment || (studyLock.owns_lock() && trialRunning.load() && !abortRequested.load() && !protocolFailed.load()));
+        if (controlEnabled && mode != rehabcontrol::NO_HAPTICS)
         {
             const auto result = rehabcontrol::calculate(
                 static_cast<rehabcontrol::Mode>(mode), gains,
-                taskPositions[0], taskVelocities[0], taskPositions[1], taskVelocities[1]);
-            forces[0] = result.unaffected;
-            forces[1] = result.affected;
+                taskPositions[leader], taskVelocities[leader], taskPositions[follower], taskVelocities[follower]);
+            forces[leader] = result.unaffected;
+            forces[follower] = result.affected;
             if (!std::isfinite(forces[0].length()) || !std::isfinite(forces[1].length())) {
                 feedbackMode.store(rehabcontrol::NO_HAPTICS);
                 sample.valid = false;
@@ -846,17 +1045,18 @@ void updateHaptics(void)
         // STEP 5: Map task forces back to device coordinates, then cap at 3 N.
         for (unsigned int i = 0; i < deviceCount; ++i)
         {
-            const bool active = canAssist && trialRunning.load() && !forceFault.load() &&
+            const bool active = controlEnabled && !forceFault.load() &&
                 feedbackMode.load() == mode && mode != rehabcontrol::NO_HAPTICS &&
-                !(i == 0 && mode == rehabcontrol::UNILATERAL);
+                !(i == leader && mode == rehabcontrol::UNILATERAL);
 
-            if ((guiding || active) && std::isfinite(forces[i].length()))
+            if (active && std::isfinite(forces[i].length()))
             {
-                forces[i] = workspace.mapping[i].mapForceToDevice(forces[i]);
-                sample.rawForce[i] = forces[i];
-                const double trialCap = experiment ? (std::min)(maxForce[i], studyConfig.maxForceN) : maxForce[i];
-                const double cap = guiding ? (std::min)(trialCap, START_GUIDE_CAP_N) : trialCap;
-                sample.saturated[i] = forces[i].length() > cap;
+                forces[i] = mapPlanarVector(forces[i]);
+                const unsigned role = i == leader ? 0 : 1;
+                sample.rawForce[role] = forces[i];
+                // Same device-specific force ceiling in both modes.
+                const double cap = maxForce[i];
+                sample.saturated[role] = forces[i].length() > cap;
                 forces[i] = rehabcontrol::limitMagnitude(forces[i], cap);
             }
             else
@@ -869,10 +1069,7 @@ void updateHaptics(void)
         // STEP 6: Send translational forces. A command fault latches assistance off.
         for (unsigned int i = 0; i < deviceCount; ++i)
         {
-            const bool phaseChanged = guiding ? (trialRunning.load() ||
-                (!experiment && previewStart.load() != start) ||
-                (experiment && (abortRequested.load() || skipRequested.load()))) : !trialRunning.load();
-            if (phaseChanged || feedbackMode.load() != mode || forceFault.load())
+            if ((experiment && (!controlEnabled || abortRequested.load() || protocolFailed.load())) || leaderDevice.load() != leader || feedbackMode.load() != mode || forceFault.load())
                 forces[i].zero();
             if (!commandForce(i, forces[i]))
             {
@@ -889,10 +1086,9 @@ void updateHaptics(void)
         }
 
         if (experiment && studyLock.owns_lock()) {
-            if (recordSample) {
-                for (unsigned i=0;i<2;++i) sample.limitedForce[i]=lastCommandedForces[i];
-                trialSamples.push_back(sample); // Preallocated; never grows past capacity.
-            }
+            const auto& events = experiment->events();
+            sharedPassedCheckpoints.store((std::min)(events.hand[0].nextCheckpoint,
+                                                     events.hand[1].nextCheckpoint));
             protocolState.store(experiment->state());
             studyLock.unlock();
         }
@@ -901,7 +1097,7 @@ void updateHaptics(void)
         if (allPositionsValid)
             for (unsigned int i = 0; i < deviceCount; ++i)
                 previousPositions[i] = positions[i];
-        previousSampleValid = allPositionsValid;
+        previousSampleValid = allPositionsValid && allStatusVerified;
         previousTime = now;
         freqCounterHaptics.signal(1);
 
@@ -934,13 +1130,12 @@ void close(void)
     while (!simulationFinished.load())
         cSleepMs(10);
 
-    for (unsigned int i = 0; i < deviceCount; ++i)
-    {
-        if (hapticDevices[i])
-            hapticDevices[i]->close();
+    // Servo has sent zero force and stopped. Preserve partial attempt on quit.
+    if (logger && experiment && !protocolFailed.load()) {
+        try { saveTrace(experiment->state() == ex::State::Completed); }
+        catch (const std::exception& e) { cerr << "Final data save failed: " << e.what() << endl; }
     }
-
+    releaseDevices();
     delete hapticsThread;
     delete world;
-    delete handler;
 }

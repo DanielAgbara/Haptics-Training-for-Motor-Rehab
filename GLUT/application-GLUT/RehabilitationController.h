@@ -42,10 +42,10 @@ namespace rehabcontrol {
         double affectedK = 30.0;
 
         // Affected hand relative damping (N*s/m)
-        double affectedB = 0.1;
+        double affectedB = 1;
 
         // Unaffected hand relative damping (N*s/m)
-        double unaffectedB = 0.1;
+        double unaffectedB = 1;
     };
 
     // =====================================================

@@ -1,102 +1,108 @@
 #pragma once
-// CSV export for completed AND aborted attempts. Call outside the servo loop.
-// Provide an existing, unique participant/session directory; no personal names.
-#include "PerformanceMetrics.h"
+// C++14. Single writer on graphics/shutdown thread; never write files in servo.
+#include "ExperimentManager.h"
 #include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <locale>
-#include <sstream>
-
+#include <cerrno>
+#include <iterator>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 namespace rehabexperiment {
+struct TraceRow {
+    double time, ly, lz, ry, rz;
+    std::size_t leftTarget, rightTarget; // zero-based next checkpoint; count = finish
+    bool leftFinished, rightFinished;
+};
 class DataLogger {
     std::string folder;
-    static std::ofstream create(const std::string& path) {
-        // Refuse to overwrite existing experiment data. Single writer only.
-        {std::ifstream existing(path);if(existing.good()) throw std::runtime_error("File already exists: "+path);}
-        std::ofstream f(path);f.imbue(std::locale::classic());f.exceptions(std::ios::failbit|std::ios::badbit);
-        f<<std::setprecision(17);return f;
+    unsigned id;
+    bool leftDominant;
+    static bool mkdirNew(const std::string& p) {
+#ifdef _WIN32
+        int r = _mkdir(p.c_str());
+#else
+        int r = mkdir(p.c_str(), 0777);
+#endif
+        if (r == 0) return true;
+        if (errno == EEXIST) return false;
+        throw std::runtime_error("Cannot create directory: " + p);
     }
-    static std::string csv(const std::string& s) {
-        std::string out="\"";for(char c:s){if(c=='\"')out+='\"';out+=c;}return out+'\"';
+    static std::ofstream output(const std::string& p, bool append=false) {
+        std::ofstream f(p.c_str(), append ? std::ios::app : std::ios::out);
+        f.exceptions(std::ios::failbit | std::ios::badbit);
+        f.imbue(std::locale::classic()); f << std::setprecision(17);
+        return f;
     }
-    static void vector(std::ostream& f,const cVector3d& v) {f<<','<<v.x()<<','<<v.y()<<','<<v.z();}
-    static void number(std::ostream& f,double x) {if(std::isfinite(x))f<<x;}
+    // Shared reference files must be identical across participants.
+    static void reference(const std::string& p, const std::string& content) {
+        std::ifstream f(p.c_str());
+        if (f.good()) {
+            std::string old((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (old != content) throw std::runtime_error("Reference changed: " + p + "; archive the data folder before changing protocol/geometry.");
+        } else { auto out=output(p); out << content; out.close(); }
+    }
+    static const char* filename(Phase p) {
+        return p == Phase::PreTest ? "pretest.csv" : p == Phase::PostTest ? "postest.csv" : "training.csv";
+    }
 public:
-    explicit DataLogger(std::string existingSessionFolder):folder(existingSessionFolder) {
-        if(folder.empty())throw std::invalid_argument("Session directory required");
+    // Root must be the actual source folder, not the executable output directory.
+    DataLogger(const std::string& root, unsigned participant, bool left,
+               const ExperimentConfig& cfg, const std::vector<rehabpath::Trajectory>& paths)
+        : folder(root+"/data/"+std::to_string(participant)), id(participant), leftDominant(left) {
+        const std::string data=root+"/data";
+        mkdirNew(data); mkdirNew(data+"/trajectory_meta");
+        std::ostringstream assignments; assignments << "participant_id,block_1,block_2,block_3\n";
+        for (unsigned i=0;i<12;++i) {
+            const auto plan=makeSchedule(cfg,i,false);
+            assignments << i+1;
+            for (unsigned b=1;b<=3;++b) {
+                for (const auto& t:plan) if(t.phase==Phase::ConditionTrial && t.block==b) { assignments << ',' << name(t.condition); break; }
+            }
+            assignments << '\n';
+        }
+        reference(data+"/block_assignment.csv",assignments.str());
+        for (const auto& p:paths) {
+            std::ostringstream s; s.imbue(std::locale::classic()); s << std::setprecision(17);
+            s << "point_index,y_m,z_m,arc_length_m,region,target_index,radius_m\n";
+            double arc=0;
+            for (std::size_t i=0;i<p.points.size();++i) {
+                if(i) arc+=(p.points[i]-p.points[i-1]).length();
+                s << i << ',' << p.points[i].y() << ',' << p.points[i].z() << ',' << arc;
+                if(i==0) s << ",start,," << p.start.radius;
+                else if(i+1==p.points.size()) s << ",finish," << p.checkpoints.size() << ',' << p.finish.radius;
+                else {
+                    bool gate=false;
+                    for(std::size_t j=0;j<p.checkpoints.size();++j) if(p.checkpoints[j].pointIndex==i) {
+                        s << ",checkpoint," << j << ',' << p.checkpoints[j].region.radius; gate=true; break;
+                    }
+                    if(!gate) s << ",,,";
+                }
+                s << '\n';
+            }
+            reference(data+"/trajectory_meta/"+p.id+".csv",s.str());
+        }
+        if(!mkdirNew(folder)) throw std::runtime_error("Participant folder already exists: " + folder + "; refusing to overwrite.");
+        for(const char* file:{"pretest.csv","training.csv","postest.csv"}) {
+            auto f=output(folder+"/"+file);
+            f << "participant_id,dominant_hand,non_dominant_hand,trial_id,attempt,block,condition,trajectory_id,timestamp_s,left_y_m,left_z_m,right_y_m,right_z_m,left_target_waypoint,right_target_waypoint,left_finished,right_finished,attempt_status\n";
+            f.close();
+        }
     }
-    void saveSchedule(const ExperimentConfig& cfg,const std::vector<Trial>& plan,unsigned slot,
-                      unsigned leaderDeviceIndex) const {
-        if(leaderDeviceIndex>1)throw std::invalid_argument("Invalid leader device");
-        auto f=create(folder+"/schedule.csv");
-        f<<"trial,phase,condition,shape,block,scored\n";
-        for(const auto& t:plan)f<<t.number<<','<<name(t.phase)<<','<<name(t.condition)<<','<<csv(t.shape)<<','<<t.block<<','<<t.scored()<<'\n';
-        f.close();
-        auto c=create(folder+"/config.csv");
-        c<<"parameter,value\nseed,"<<cfg.seed<<"\nslot,"<<slot<<"\nleader_device,"<<leaderDeviceIndex
-         <<"\nshape_1,"<<csv(cfg.shapes[0])<<"\nshape_2,"<<csv(cfg.shapes[1])<<"\nrepetitions,"<<cfg.repetitionsPerShape
-         <<"\nanalysis_hz,"<<cfg.analysisHz<<"\nmax_gap_s,"<<cfg.maxSampleGapS<<"\ntimeout_s,"<<cfg.trialTimeoutS
-         <<"\nrequested_force_cap_n,"<<cfg.maxForceN<<"\nK,"<<cfg.stiffness<<"\nBF,"<<cfg.followerDamping<<"\nBL,"<<cfg.leaderDamping<<'\n';
-        c.close();
-    }
-    // Save exact path geometry so the offline analysis can reproduce the arcs.
-    void savePath(const rehabpath::Trajectory& path) const {
-        if(path.id.empty()||path.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)
-            throw std::invalid_argument("Unsafe path ID");
-        auto f=create(folder+"/path_"+path.id+".csv");
-        f<<"point_index,x_m,y_m,z_m,region,radius_m\n";
-        for(std::size_t i=0;i<path.points.size();++i) {
-            f<<i;vector(f,path.points[i]);
-            if(i==0)f<<",start,"<<path.start.radius;
-            else if(i+1==path.points.size())f<<",finish,"<<path.finish.radius;
-            else {bool gate=false;for(const auto& cp:path.checkpoints)if(cp.pointIndex==i){f<<",checkpoint,"<<cp.region.radius;gate=true;break;}if(!gate)f<<",,";}
-            f<<'\n';
+    void save(const Trial& t,unsigned attempt,unsigned selectedBlock,const std::vector<TraceRow>& rows,bool completed) const {
+        if(!t.scored() || rows.empty()) return;
+        auto f=output(folder+"/"+filename(t.phase),true);
+        for(const auto& r:rows) {
+            f << id << ',' << (leftDominant?"L,R":"R,L") << ',' << t.number << ',' << attempt << ','
+              << (t.phase==Phase::PostTest?selectedBlock:t.block) << ',' << name(t.condition) << ',' << t.shape << ','
+              << r.time << ',' << r.ly << ',' << r.lz << ',' << r.ry << ',' << r.rz << ',' << r.leftTarget << ',' << r.rightTarget
+              << ',' << r.leftFinished << ',' << r.rightFinished << ',' << (completed?"completed":"aborted") << '\n';
         }
         f.close();
-    }
-    void saveAttempt(const Trial& trial,unsigned attempt,const Events& ev,const std::vector<Sample>& samples,
-                     State terminal,const std::string& reason,const TrialMetrics& metrics) const {
-        if(terminal!=State::Completed && terminal!=State::Aborted)throw std::logic_error("Save terminal attempts only");
-        const std::string base=folder+"/trial_"+std::to_string(trial.number)+"_attempt_"+std::to_string(attempt);
-        auto f=create(base+"_samples.csv");
-        f<<"time_s,valid";
-        for(const char* h:{"L","F"}) {
-            for(const char* v:{"task_pos_m","task_vel_mps","device_pos_m","raw_force_n","limited_force_n"})
-                for(const char* axis:{"x","y","z"})f<<','<<h<<'_'<<v<<'_'<<axis;
-            f<<','<<h<<"_saturated";
-        }
-        f<<'\n';
-        for(const auto& s:samples) {
-            f<<s.time<<','<<s.valid;
-            for(unsigned h=0;h<2;++h){vector(f,s.position[h]);vector(f,s.velocity[h]);vector(f,s.rawPosition[h]);vector(f,s.rawForce[h]);vector(f,s.limitedForce[h]);f<<','<<s.saturated[h];}
-            f<<'\n';
-        }
-        f.close();
-        auto e=create(base+"_events.csv");e<<"event,hand,checkpoint,time_s\n";
-        if(std::isfinite(ev.go))e<<"go,,,"<<ev.go<<'\n';
-        for(unsigned h=0;h<2;++h) {
-            const auto& p=ev.hand[h];const char* label=h==0?"L":"F";
-            if(p.started)e<<"start_exit,"<<label<<",,"<<p.startTime<<'\n';
-            for(std::size_t j=0;j<p.checkpointTimes.size();++j)e<<"checkpoint,"<<label<<','<<j+1<<','<<p.checkpointTimes[j]<<'\n';
-            if(p.finished)e<<"finish,"<<label<<",,"<<p.finishTime<<'\n';
-        }
-        e.close();
-        auto m=create(base+"_summary.csv");
-        m<<"field,value\ntrial,"<<trial.number<<"\nattempt,"<<attempt<<"\nphase,"<<name(trial.phase)<<"\ncondition,"<<name(trial.condition)
-         <<"\nshape,"<<csv(trial.shape)<<"\nblock,"<<trial.block<<"\nscored,"<<trial.scored()<<"\ncompleted,"<<(terminal==State::Completed)
-         <<"\nreason,"<<csv(reason)<<"\nanalyzable,"<<metrics.analyzable<<"\nanalysis_reason,"<<csv(metrics.reason)<<'\n';
-        auto field=[&](const std::string& key,double v){m<<key<<',';number(m,v);m<<'\n';};
-        field("completion_s",metrics.completionS);field("separation_rms_mm",metrics.separationRmsMm);
-        field("mean_signed_checkpoint_lag_s",metrics.meanSignedCheckpointLagS);field("mean_absolute_checkpoint_lag_s",metrics.meanAbsoluteCheckpointLagS);
-        field("start_lag_s",metrics.startLagS);field("finish_lag_s",metrics.finishLagS);field("sampling_hz",metrics.samplingHz);
-        field("largest_gap_s",metrics.largestGapS);field("net_commanded_work_j",metrics.netCommandedWorkJ);
-        for(unsigned h=0;h<2;++h) {
-            std::string prefix=h==0?"L_":"F_";const auto& v=metrics.hand[h];
-            field(prefix+"path_rms_mm",v.pathRmsMm);field(prefix+"mean_speed_mps",v.meanSpeedMps);
-            field(prefix+"force_rms_n",v.forceRmsN);field(prefix+"peak_force_n",v.peakForceN);
-            field(prefix+"saturation_fraction",v.saturationFraction);field(prefix+"commanded_work_j",v.commandedWorkJ);
-        }
-        m.close();
     }
 };
 } // namespace rehabexperiment

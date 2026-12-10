@@ -8,7 +8,7 @@
 
 namespace rehabexperiment {
 using chai3d::cVector3d;
-enum class State { WaitingForStart, Ready, Running, Completed, Aborted, Rest, SessionComplete };
+enum class State { WaitingForStart, Ready, Running, Completed, Aborted, Rest, StageComplete, PostTestChoice, SessionComplete };
 struct Sample {
     double time = 0; // Seconds on common monotonic clock, NOT wall time.
     cVector3d position[2] = {cVector3d(0,0,0),cVector3d(0,0,0)};
@@ -27,14 +27,17 @@ class ExperimentManager {
     ExperimentConfig cfg;
     std::vector<Trial> plan;
     std::size_t cursor = 0;
+    bool testMode = false;
+    unsigned selectedBlock = 0;
     const rehabpath::Trajectory* path = nullptr; // Owner must keep geometry alive.
     State status = State::Rest; // Show the first stage before preparing a trial.
     Events events_;
     const char* reason_ = "";
     double lastTime = -std::numeric_limits<double>::infinity();
 public:
-    ExperimentManager(const ExperimentConfig& c, unsigned slot) : cfg(c), plan(makeSchedule(c,slot)) {}
+    ExperimentManager(const ExperimentConfig& c, unsigned slot, bool testing = false) : cfg(c), plan(makeSchedule(c,slot,testing)), testMode(testing) {}
     const std::vector<Trial>& schedule() const { return plan; }
+    unsigned postTestBlock() const { return selectedBlock; }
     const Trial& current() const { return plan.at(cursor); }
     State state() const { return status; }
     const Events& events() const { return events_; }
@@ -77,18 +80,66 @@ public:
         if (status != State::Ready || t != lastTime) return false;
         events_.go = t; status = State::Running; return true;
     }
-    // Advance only after saving the attempt and its reason, including aborts.
-    // No automatic retries: define a retry policy before participant testing.
+    // Only completed trials advance. Practice repeats indefinitely.
+    // An aborted attempt is retried, never counted as a completed trial.
     void advance() {
-        if (status != State::Completed && status != State::Aborted) throw std::logic_error("Trial not terminal");
-        const Trial& previous = current();
+        if (status != State::Completed && status != State::Aborted)
+            throw std::logic_error("Trial not terminal");
         path = nullptr;
-        if (++cursor == plan.size()) { status = State::SessionComplete; return; }
-        const Trial& next = current();
-        // Pause at every stage or block boundary, including familiarization.
-        const bool breakRequired = (previous.block != next.block) ||
-            (previous.phase != next.phase);
-        status = breakRequired ? State::Rest : State::WaitingForStart;
+        if (status == State::Aborted || current().phase == Phase::Practice) {
+            status = State::WaitingForStart;
+            return;
+        }
+        // Keep cursor on the completed trial until the operator acknowledges.
+        if (cursor + 1 == plan.size() || current().phase != plan[cursor+1].phase ||
+            current().block != plan[cursor+1].block) {
+            status = State::StageComplete;
+            return;
+        }
+        ++cursor;
+        status = State::WaitingForStart;
+    }
+    // Debug-only shortcut: skip one scheduled trial, without recording an attempt.
+    // Practice still ends with N. This method is called under the application mutex.
+    bool skipTrial() {
+        if (!testMode || (status != State::WaitingForStart && status != State::Ready &&
+            status != State::Running && status != State::Aborted)) return false;
+        if (current().phase == Phase::Practice) return false;
+        status = State::Completed;
+        advance();
+        return true;
+    }
+    // Select the actual condition from this session's training order, not a new shuffle.
+    bool choosePostTestBlock(unsigned block) {
+        if (status != State::PostTestChoice || block < 1 || block > 3) return false;
+        for (const auto& trial : plan) {
+            if (trial.phase == Phase::ConditionTrial && trial.block == block) {
+                const Condition condition = trial.condition;
+                for (auto& post : plan)
+                    if (post.phase == Phase::PostTest) post.condition = condition;
+                selectedBlock = block;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool confirmPostTest() {
+        if (status != State::PostTestChoice || selectedBlock == 0) return false;
+        status = State::WaitingForStart;
+        return true;
+    }
+    // Operator N ends familiarization, even during an ongoing practice trial.
+    bool finishPractice() {
+        if (status == State::SessionComplete || current().phase != Phase::Practice) return false;
+        path = nullptr;
+        ++cursor;
+        status = State::Rest;
+        return true;
+    }
+    void acknowledgeStage() {
+        if (status != State::StageComplete) return;
+        if (++cursor == plan.size()) status = State::SessionComplete;
+        else status = current().phase == Phase::PostTest ? State::PostTestChoice : State::Rest;
     }
     void endRest() { if (status == State::Rest) status = State::WaitingForStart; }
 };

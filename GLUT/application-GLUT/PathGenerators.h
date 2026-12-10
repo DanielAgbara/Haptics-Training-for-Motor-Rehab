@@ -13,6 +13,9 @@
 #include <string>
 #include <utility>
 #include <cstddef>
+#include <fstream>
+#include <iomanip>
+#include <locale>
 
 namespace rehabpath {
 using chai3d::cVector3d;
@@ -269,6 +272,17 @@ struct Checkpoint {
     Region region;
 };
 
+enum class TrialGroup { Familiarization, Block, Advanced };
+
+inline const char* groupName(TrialGroup group) {
+    switch (group) {
+        case TrialGroup::Familiarization: return "familiarization";
+        case TrialGroup::Block: return "block";
+        case TrialGroup::Advanced: return "advanced";
+    }
+    return "unknown";
+}
+
 struct Trajectory {
     std::string id;
     std::string name;
@@ -278,6 +292,8 @@ struct Trajectory {
     Region start;
     Region finish;
     std::vector<Checkpoint> checkpoints;
+    TrialGroup group = TrialGroup::Block;
+    std::string difficulty; // Proposed difficulty, not a validated ranking.
 };
 
 struct LibraryConfig {
@@ -291,7 +307,10 @@ struct LibraryConfig {
     double halfWidth = 0.06;
     double halfHeight = 0.035;
     double superellipseExponent = 4.0;
-    double verticalOffset = 0.0;
+    double verticalOffset = -0.020; // Physical trajectory Z translation (m).
+    // Independent geometric scaling; checkpoint radii stay fixed.
+    double blockScale = 1.0;
+    double advancedScale = 1.15;
 };
 
 inline void requirePositive(double value, const char* message) {
@@ -362,6 +381,33 @@ inline Path spiral(double radius, int count = 401) {
     }, false, count);
 }
 
+// Advanced paths: dimensions are supplied by the caller.
+inline Path roseFive(double a, double b, int count = 401) {
+    requirePositive(a, "Invalid rose half-width");
+    requirePositive(b, "Invalid rose half-height");
+    return planarCurve([=](double t) {
+        t *= 0.5; // One traversal of all five petals.
+        const double r = std::cos(5.0*t);
+        return cVector3d(0, a*r*std::cos(t), b*r*std::sin(t));
+    }, true, count);
+}
+
+inline Path lissajous34(double a, double b, int count = 401) {
+    requirePositive(a, "Invalid Lissajous half-width");
+    requirePositive(b, "Invalid Lissajous half-height");
+    return planarCurve([=](double t) {
+        return cVector3d(0, a*std::sin(3.0*t + PI/4.0), b*std::sin(4.0*t));
+    }, true, count);
+}
+
+inline Path tripleSine(double a, double b, int count = 401) {
+    requirePositive(a, "Invalid triple-sine half-width");
+    requirePositive(b, "Invalid triple-sine amplitude");
+    return planarCurve([=](double t) {
+        return cVector3d(0, a*(t/PI-1.0), b*std::sin(3.0*t));
+    }, false, count);
+}
+
 // Wrap any existing geometric generator in the same experimental metadata.
 // Fractions are strictly ordered arc-length fractions in (0,1).
 // For self-intersections, choose fractions on both sides of each crossing.
@@ -379,15 +425,21 @@ inline Trajectory makeTrajectory(const std::string& id, const std::string& name,
     Trajectory result;
     result.id = id;
     result.name = name;
+    if (!std::isfinite(config.verticalOffset))
+        throw std::invalid_argument("Invalid trajectory vertical offset");
     result.points = points;
+    // Translate actual task geometry, not just the rendered object.
+    for (auto& point : result.points)
+        point = point + cVector3d(0, 0, config.verticalOffset);
+    const auto& translated = result.points;
     result.closed = closed;
-    result.start = Region{points.front(), config.startRadius};
-    result.finish = Region{points.back(), config.finishRadius};
-    std::vector<double> cumulative(points.size(), 0.0);
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        if (!std::isfinite(points[i].length()) || std::abs(points[i].x()) > 1e-8)
+    result.start = Region{translated.front(), config.startRadius};
+    result.finish = Region{translated.back(), config.finishRadius};
+    std::vector<double> cumulative(translated.size(), 0.0);
+    for (std::size_t i = 0; i < translated.size(); ++i) {
+        if (!std::isfinite(translated[i].length()) || std::abs(translated[i].x()) > 1e-8)
             throw std::invalid_argument("Experimental path must be finite and planar (X=0)");
-        if (i) cumulative[i] = cumulative[i-1] + length(points[i-1], points[i]);
+        if (i) cumulative[i] = cumulative[i-1] + length(translated[i-1], translated[i]);
     }
     result.totalLength = cumulative.back();
     requirePositive(result.totalLength, "Invalid path length");
@@ -400,10 +452,10 @@ inline Trajectory makeTrajectory(const std::string& id, const std::string& name,
         auto it = std::lower_bound(cumulative.begin(), cumulative.end(), target);
         std::size_t index = static_cast<std::size_t>(it - cumulative.begin());
         if (index > 0 && target-cumulative[index-1] < cumulative[index]-target) --index;
-        if (index <= lastIndex || index >= points.size()-1)
+        if (index <= lastIndex || index >= translated.size()-1)
             throw std::invalid_argument("Insufficient samples for distinct checkpoints");
         result.checkpoints.push_back(Checkpoint{index, cumulative[index],
-            Region{points[index], config.checkpointRadius}});
+            Region{translated[index], config.checkpointRadius}});
         lastIndex = index;
         lastFraction = f;
     }
@@ -419,28 +471,86 @@ inline Trajectory makeTrajectory(const std::string& id, const std::string& name,
     return result;
 }
 
-// Candidate library, not a finalized experimental schedule.
+// Full library in protocol order. Use buildGroup() to select a trial phase.
 inline std::vector<Trajectory> buildLibrary(const LibraryConfig& c = LibraryConfig()) {
     requirePositive(c.lineLength, "Invalid line length");
-    const std::vector<double> openGates = {0.2, 0.4, 0.6, 0.8};
-    const std::vector<double> loopGates = {0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875};
-    // Crossing at half a lap: do not use the crossing itself as a gate.
+    requirePositive(c.blockScale, "Invalid block scale");
+    requirePositive(c.advancedScale, "Invalid advanced scale");
+    auto scaled = [](Path points, double factor) {
+        for (auto& point : points) point = point * factor;
+        return points;
+    };
+    const std::vector<double> familiarGates = {0.2, 0.4, 0.6, 0.8};
+    const std::vector<double> openGates = {0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875};
+    const std::vector<double> loopGates = openGates;
     const std::vector<double> eightGates = {0.08, 0.20, 0.32, 0.43, 0.57, 0.68, 0.80, 0.92};
     const Path waypoints = {cVector3d(0,-0.05,0), cVector3d(0,-0.02,0.025),
                             cVector3d(0,0.02,-0.025), cVector3d(0,0.05,0)};
     std::vector<Trajectory> library;
-    library.push_back(makeTrajectory("line", "Straight line", line(cVector3d(0,-c.lineLength/2,0), cVector3d(0,c.lineLength/2,0),c.samples),false,openGates,c));
-    library.push_back(makeTrajectory("circle", "Circle", circle(c.circleRadius,c.samples),true,loopGates,c));
-    library.push_back(makeTrajectory("ellipse", "Ellipse", ellipse(c.halfWidth,c.halfHeight,c.samples),true,loopGates,c));
-    library.push_back(makeTrajectory("figure8", "Figure eight", figureEight(c.halfWidth,c.halfHeight,c.samples),true,eightGates,c));
-    library.push_back(makeTrajectory("superellipse", "Hyperellipse / superellipse", superellipse(c.halfWidth,c.halfHeight,c.superellipseExponent,c.samples),true,loopGates,c));
-    library.push_back(makeTrajectory("sine", "Sinusoidal wave", sineWave(c.lineLength,c.halfHeight,c.samples),false,openGates,c));
-    library.push_back(makeTrajectory("spiral", "Spiral", spiral(c.halfWidth,c.samples),false,openGates,c));
-    library.push_back(makeTrajectory("bezier", "Piecewise Bezier", bezier(waypoints,c.samples),false,openGates,c));
-    library.push_back(makeTrajectory("spline", "Natural cubic spline", spline(waypoints,c.samples),false,openGates,c));
-    library.push_back(makeTrajectory("clothoid", "Clothoid-like curve", clothoid(waypoints,c.samples),false,openGates,c));
-    // The original screw() and minimumJerk() remain available separately.
+    auto add = [&](Trajectory t, TrialGroup group, const char* difficulty) {
+        t.group = group;
+        t.difficulty = difficulty;
+        library.push_back(std::move(t));
+    };
+    add(makeTrajectory("line", "Straight line", line(cVector3d(0,-c.lineLength/2,0), cVector3d(0,c.lineLength/2,0),c.samples),false,familiarGates,c), TrialGroup::Familiarization, "easy");
+    add(makeTrajectory("circle", "Circle", scaled(circle(c.circleRadius,c.samples), c.blockScale),true,loopGates,c), TrialGroup::Block, "easy");
+    add(makeTrajectory("superellipse", "Hyperellipse / superellipse", scaled(superellipse(c.halfWidth,c.halfHeight,c.superellipseExponent,c.samples), c.blockScale),true,loopGates,c), TrialGroup::Block, "moderate");
+    add(makeTrajectory("sine", "Sinusoidal wave", scaled(sineWave(c.lineLength,c.halfHeight,c.samples), c.blockScale),false,openGates,c), TrialGroup::Block, "moderate");
+    add(makeTrajectory("ellipse", "Ellipse", scaled(ellipse(c.halfWidth,c.halfHeight,c.samples), c.blockScale),true,loopGates,c), TrialGroup::Block, "easy");
+    add(makeTrajectory("bezier", "Piecewise Bezier", scaled(bezier(waypoints,c.samples), c.blockScale),false,openGates,c), TrialGroup::Block, "moderate");
+    add(makeTrajectory("spiral", "Spiral", scaled(spiral(c.halfWidth,c.samples), c.blockScale),false,openGates,c), TrialGroup::Block, "hard");
+    add(makeTrajectory("clothoid", "Clothoid-like curve", scaled(clothoid(waypoints,c.samples), c.blockScale),false,openGates,c), TrialGroup::Block, "moderate");
+    add(makeTrajectory("figure8", "Figure eight", scaled(figureEight(c.halfWidth,c.halfHeight,c.samples), c.blockScale),true,eightGates,c), TrialGroup::Block, "hard");
+    add(makeTrajectory("triple_sine", "Triple sinusoidal wave", scaled(tripleSine(c.halfWidth,c.halfHeight,c.samples), c.advancedScale),false,{0.07692308, 0.15384615, 0.23076923, 0.30769231, 0.38461538, 0.46153846, 0.53846154, 0.61538462, 0.69230769, 0.76923077, 0.84615385, 0.92307692},c), TrialGroup::Advanced, "very_hard");
+    add(makeTrajectory("rose5", "Five-petal rose", scaled(roseFive(c.halfWidth,c.halfHeight,c.samples), c.advancedScale),true,{0.06000000, 0.13000000, 0.23000000, 0.32000000, 0.43000000, 0.52000000, 0.63000000, 0.72000000, 0.83000000, 0.92000000},c), TrialGroup::Advanced, "very_hard");
+    add(makeTrajectory("lissajous34", "Lissajous 3:4", scaled(lissajous34(c.halfWidth,c.halfHeight,c.samples), c.advancedScale),true,{0.06250000, 0.12500000, 0.18750000, 0.25000000, 0.31250000, 0.37500000, 0.43750000, 0.50000000, 0.56250000, 0.62500000, 0.68750000, 0.75000000, 0.81250000, 0.87500000, 0.93750000},c), TrialGroup::Advanced, "very_hard");
     return library;
+}
+
+// Select only trajectories appropriate for the requested phase.
+inline std::vector<Trajectory> buildGroup(TrialGroup group,
+                                          const LibraryConfig& c = LibraryConfig()) {
+    auto library = buildLibrary(c);
+    library.erase(std::remove_if(library.begin(), library.end(),
+        [group](const Trajectory& t) { return t.group != group; }), library.end());
+    return library;
+}
+
+// Export the actual geometry and ordered gates, not just generator parameters.
+// Call once before the experiment, outside the haptic servo loop.
+// The caller supplies an existing workspace directory and a CSV filename.
+inline void saveTrajectoryMetadata(const std::string& filename,
+                                    const std::vector<Trajectory>& library) {
+    std::ofstream out(filename.c_str());
+    if (!out) throw std::runtime_error("Cannot open trajectory metadata: " + filename);
+    out.imbue(std::locale::classic());
+    out << std::setprecision(17);
+    out << "trajectory_id,name,group,difficulty,closed,total_length_m,sample_count,checkpoint_count,record_type,record_index,point_index,arc_length_m,x_m,y_m,z_m,radius_m\n";
+    for (const auto& t : library) {
+        auto row = [&](const char* type, std::size_t index, std::size_t pointIndex,
+                       double arc, const cVector3d& p, double radius) {
+            out << t.id << ',' << t.name << ',' << groupName(t.group) << ','
+                << t.difficulty << ',' << (t.closed ? 1 : 0) << ',' << t.totalLength
+                << ',' << t.points.size() << ',' << t.checkpoints.size() << ','
+                << type << ',' << index << ',' << pointIndex << ',' << arc << ','
+                << p.x() << ',' << p.y() << ',' << p.z() << ',';
+            if (radius > 0.0) out << radius;
+            out << '\n';
+        };
+        double arc = 0.0;
+        for (std::size_t i = 0; i < t.points.size(); ++i) {
+            if (i) arc += length(t.points[i-1], t.points[i]);
+            row("path_point", i, i, arc, t.points[i], 0.0);
+        }
+        row("start", 0, 0, 0.0, t.start.center, t.start.radius);
+        for (std::size_t i = 0; i < t.checkpoints.size(); ++i) {
+            const auto& cp = t.checkpoints[i];
+            row("checkpoint", i, cp.pointIndex, cp.arcLength, cp.region.center, cp.region.radius);
+        }
+        row("finish", 0, t.points.size()-1, t.totalLength, t.finish.center, t.finish.radius);
+    }
+    out.close();
+    if (!out) throw std::runtime_error("Failed writing trajectory metadata: " + filename);
 }
 
 // Independent per-hand tracking state. Reset before every trial. Call update
